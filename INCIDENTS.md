@@ -13,6 +13,54 @@
 > a path that cannot be pointed at in the tree — a name you cannot follow is
 > rot whether or not it once existed.
 
+## FIXED — absorb's space check compared zeros, and its recipe left a gap
+
+  **Date:** Nov 28, 2026
+  **Severity:** High for the feature (a guarded operation ran unguarded and could
+  destroy a source; every absorbed volume was reported DAMAGED)
+  **Status:** **FIXED and measured.** Two independent defects, both found by asking
+  "can a target that is more than half full be adopted?".
+
+  **1. The guard compared two zeros.** `absorb_commit` checked
+  `p->free_blocks < p->used_blocks` BEFORE `absorb_write_reserve_list`, which is the
+  call that fills both fields. Measured with a temporary print on an 88%-full ext4:
+
+  ```
+  [absdebug] bytes=104857600 used_blocks=0 free_blocks=0 prefix_blocks=320 used_extents=0
+  ```
+
+  So mkfs ran over a live filesystem, the superblock was overwritten, and the
+  failure surfaced later as `no room for 257 more blocks` -- the opposite of the
+  "refuse before touching anything" the precheck exists for. Fixed by ordering:
+  write the map, THEN check, THEN stage, THEN mkfs. Same target after the fix:
+  `REFUSED: 22485 block(s) used, only 3115 free`, sha256 unchanged, e2fsck clean.
+
+  **2. The published recipe did not tile the file.** `vol_fsck`'s coherence rule
+  says it plainly: *"the entries tile [0, size) ... a gap would decode into
+  malloc'd-but-unwritten bytes ... damage, not sparseness (the format has no sparse
+  representation)"*. `absorb_publish` named only the prefix and the reserved ranges,
+  so **any target with free space at the tail** -- i.e. every device -- produced a
+  `old.<fs>` whose entries stopped short of the row's size. It read back correctly
+  anyway (`--deep` verified 200 MiB, `invf-cat` gave a byte-identical file) because
+  fresh pages happen to be zeroed; `invf-fsck` called the volume DAMAGED.
+
+  Fixed by tiling: gaps are covered by entries that all point at ONE shared zero
+  segment (one 1 MiB blob plus one remainder), so the tiling costs ~1 MiB of data
+  and ~24 bytes of entry per MiB, and reads return deterministic zeros. On the
+  64 MiB-ext4-in-a-200-MiB-target case: `commit rc=0`, `invf-fsck` **OK**,
+  `--deep` `1 ok, 0 corrupt, 209715200 bytes verified`, `old.ext4` sha matches.
+
+  **Why the suite missed both:** it never ran `invf-fsck` on the absorbed volume, and
+  its fixture was an image the same size as the filesystem (no tail gap). Legs 1b
+  and 1c now assert exactly those two things, and leg 5 asserts that a refusal
+  leaves the source byte-identical with no staging file created.
+
+  **The practical answer to "used > free":** grow the target. `truncate -s +N` on an
+  image, or a bigger partition -- the ext4 inside is untouched, the extra space
+  becomes device space for the volume, and the adoption then satisfies the check.
+  Measured: 64 MiB at 86% used refuses; the same file grown to 200 MiB adopts,
+  byte-identical, fsck OK.
+
 ## FIXED — the ENOSPC precheck read a per-child bitmap with an absolute index
 
   **Date:** Nov 28, 2026

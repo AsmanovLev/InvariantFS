@@ -70,6 +70,18 @@ Staging is not an optimisation. Reading the reserved ranges from the target whil
 the framed copy lands in the target's own free space destroys source bytes that
 have not been read yet, because a filesystem that fills its device has its free
 space interleaved with its used ranges.
+.PP
+The copy has to fit in the space the old filesystem leaves, so an in\-place
+adoption needs a target that is less than half full. That is a statement about the
+TARGET'S SIZE, not a limit of the tool: grow the target first
+.RB ( truncate
+on an image, or a larger partition) and the same source adopts. Growing the
+filesystem inside it does not help \-\- those bytes are already counted as used.
+.PP
+The published file TILES the whole device image: the ranges the old filesystem
+does not use are covered by entries pointing at one shared zero segment, because
+the format has no sparse representation and a gap would decode into uninitialised
+bytes.
 .TP
 .B publish
 Publish a filesystem from an offline reference into a volume already built with

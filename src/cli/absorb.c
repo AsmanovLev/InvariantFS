@@ -651,6 +651,110 @@ static int absorb_copy_range(invfs_volume *v, FILE *src,
     return 0;
 }
 
+
+
+typedef struct { uint64_t off, len; int from_stage; } absorb_piece;
+
+static int absorb_piece_cmp(const void *a, const void *b)
+{
+    const absorb_piece *x = (const absorb_piece *)a, *y = (const absorb_piece *)b;
+    if (x->off != y->off) return x->off < y->off ? -1 : 1;
+    return x->len < y->len ? -1 : (x->len > y->len);
+}
+
+/* A recipe must TILE [0, size): vol_fsck's coherence rule says a gap decodes
+ * into malloc'd-but-unwritten bytes, so a short sum is damage, not sparseness
+ * (the format has no sparse representation). absorb_publish used to name only the
+ * prefix and the reserved ranges, so on any target with free space at the tail --
+ * i.e. every device, and the normal case -- the published old.<fs> had a gap: the
+ * data read back correctly by luck (fresh pages are zeroed) while fsck called the
+ * volume DAMAGED. Measured 2026-11-28 on a 64 MiB ext4 grown to a 200 MiB target:
+ * `--deep` verified all 200 MiB, `invf-fsck` refused the recipe.
+ *
+ * The gap is filled with entries that all point at ONE shared zero segment, so the
+ * tiling costs a megabyte of data plus one 24-byte entry per MiB, and reads return
+ * deterministic zeros. */
+typedef struct {
+    uint64_t pba;
+    uint32_t len;
+} absorb_zero_blob;
+
+static uint64_t absorb_zero_segment(invfs_volume *v, uint32_t clen,
+                                    absorb_zero_blob *cache, int *ncache,
+                                    absorb_plan_t *p)
+{
+    int i;
+    uint8_t *buf;
+    uint32_t crc, nblocks;
+    uint64_t pba = 0;
+    int zone = 0;
+    for (i = 0; i < *ncache; i++)
+        if (cache[i].len == clen)
+            return cache[i].pba;
+    buf = (uint8_t *)calloc(1, (size_t)clen + 8);
+    if (!buf) { snprintf(p->why, sizeof p->why, "out of memory"); return 0; }
+    crc = invfs_crc32c(buf + 8, (size_t)clen);
+    buf[0] = (uint8_t)(clen & 0xFF);
+    buf[1] = (uint8_t)((clen >> 8) & 0xFF);
+    buf[2] = (uint8_t)((clen >> 16) & 0xFF);
+    buf[3] = (uint8_t)((clen >> 24) & 0xFF);
+    buf[4] = (uint8_t)(crc & 0xFF);
+    buf[5] = (uint8_t)((crc >> 8) & 0xFF);
+    buf[6] = (uint8_t)((crc >> 16) & 0xFF);
+    buf[7] = (uint8_t)((crc >> 24) & 0xFF);
+    nblocks = (clen + 8 + INVFS_BLOCK_SIZE - 1) / INVFS_BLOCK_SIZE;
+    pba = alloc_raw_or_shadow(v, nblocks, &zone);
+    if (!pba) {
+        free(buf);
+        snprintf(p->why, sizeof p->why,
+                 "no room for the zero fill (%u bytes)", clen);
+        return 0;
+    }
+    if (io_pwrite(&v->io, pba * INVFS_BLOCK_SIZE, buf, (size_t)clen + 8) != 0) {
+        free(buf);
+        snprintf(p->why, sizeof p->why, "zero-fill write failed");
+        return 0;
+    }
+    free(buf);
+    if (*ncache < 8) {
+        cache[*ncache].pba = pba;
+        cache[*ncache].len = clen;
+        (*ncache)++;
+    }
+    return pba;
+}
+
+/* Append entries covering [off, off+len) with the shared zero segment. */
+static int absorb_emit_zeros(invfs_volume *v, invfs_ast_block_entry **ents,
+                             uint32_t *nents, uint64_t off, uint64_t len,
+                             absorb_zero_blob *cache, int *ncache,
+                             absorb_plan_t *p)
+{
+    const uint32_t chunk = 1u << 20;
+    uint64_t done = 0;
+    while (done < len) {
+        uint32_t clen = (uint32_t)((len - done) > chunk ? chunk : (len - done));
+        uint64_t pba = absorb_zero_segment(v, clen, cache, ncache, p);
+        invfs_ast_block_entry *ne;
+        if (!pba)
+            return -1;
+        ne = (invfs_ast_block_entry *)realloc(*ents,
+                                              (*nents + 1) * sizeof **ents);
+        if (!ne) { snprintf(p->why, sizeof p->why, "out of memory"); return -1; }
+        *ents = ne;
+        memset(&(*ents)[*nents], 0, sizeof (*ents)[*nents]);
+        (*ents)[*nents].file_offset = off + done;
+        (*ents)[*nents].length = clen;
+        (*ents)[*nents].zone = INVFS_ZONE_RAW;
+        (*ents)[*nents].algo = INVFS_ALGO_NONE;
+        (*ents)[*nents].block_id = *nents;
+        (*ents)[*nents].pba = pba;
+        (*nents)++;
+        done += clen;
+    }
+    return 0;
+}
+
 uint64_t absorb_publish(const char *volume, const char *out_name,
                         const char *prefix_src, const char *range_src,
                         const char *reserve_list, uint64_t prefix_blocks,
@@ -694,35 +798,97 @@ uint64_t absorb_publish(const char *volume, const char *out_name,
         return 0;
     }
 
-    /* 1. the prefix: the region mkfs overwrote, which MUST be copied */
-    if (prefix_blocks &&
-        absorb_copy_range(v, src, &ents, &nents, 0, prefix_blocks * 4096u, p) != 0)
-        goto out;
-
-    /* 2. everything else the source allocates, copied from where it lies */
-    rl = fopen(reserve_list, "r");
-    if (!rl) {
-        snprintf(p->why, sizeof p->why, "cannot read %s", reserve_list);
-        goto out;
-    }
+    /* 1+2. build the piece list: the prefix mkfs overwrote (from the stage) and
+     * every reserved range, then TILE [0, file_size) over it. Skipping the gaps
+     * is what made fsck call a freshly absorbed volume DAMAGED -- see the note on
+     * absorb_zero_segment. */
     {
-        unsigned long long rs, rc;
-        while (fscanf(rl, "%llu %llu", &rs, &rc) == 2) {
-            uint64_t off = (uint64_t)rs * 4096u, len = (uint64_t)rc * 4096u;
-            if (prefix_blocks && off < prefix_blocks * 4096u) {
-                uint64_t skip = prefix_blocks * 4096u - off;
-                if (skip >= len)
-                    continue;
-                off += skip;
-                len -= skip;
+        absorb_zero_blob zcache[8];
+        int nzcache = 0;
+        absorb_piece *rg = NULL;
+        int nr = 0, capr = 0, i;
+        uint64_t cur = 0;
+        char line[256];
+
+        if (prefix_blocks) {
+            absorb_piece *ng = (absorb_piece *)realloc(rg, (size_t)(capr = 8) * sizeof *rg);
+            if (!ng) { snprintf(p->why, sizeof p->why, "out of memory"); goto out; }
+            rg = ng;
+            rg[nr].off = 0;
+            rg[nr].len = prefix_blocks * 4096u;
+            rg[nr].from_stage = 1;
+            nr++;
+        }
+        rl = fopen(reserve_list, "r");
+        if (!rl) {
+            free(rg);
+            snprintf(p->why, sizeof p->why, "cannot read %s", reserve_list);
+            goto out;
+        }
+        while (fgets(line, sizeof line, rl)) {
+            unsigned long long rs = 0, rc = 0;
+            uint64_t off, len;
+            if (sscanf(line, "%llu %llu", &rs, &rc) != 2 || rc == 0)
+                continue;
+            off = (uint64_t)rs * 4096u;
+            len = (uint64_t)rc * 4096u;
+            if (off >= file_size)
+                continue;
+            if (len > file_size - off)
+                len = file_size - off;
+            if (nr == capr) {
+                absorb_piece *ng = (absorb_piece *)realloc(rg,
+                                        (size_t)(capr ? capr * 2 : 8) * sizeof *rg);
+                if (!ng) {
+                    fclose(rl);
+                    free(rg);
+                    snprintf(p->why, sizeof p->why, "out of memory");
+                    goto out;
+                }
+                rg = ng;
+                capr = capr ? capr * 2 : 8;
             }
-            if (len && absorb_copy_range(v, rsrc, &ents, &nents, off, len, p) != 0) {
-                fclose(rl);
+            rg[nr].off = off;
+            rg[nr].len = len;
+            rg[nr].from_stage = 0;   /* ranges are read from range_src */
+            nr++;
+        }
+        fclose(rl);
+        if (nr > 1)
+            qsort(rg, (size_t)nr, sizeof *rg, absorb_piece_cmp);
+
+        for (i = 0; i < nr; i++) {
+            uint64_t end = rg[i].off + rg[i].len;
+            int rc2;
+            if (end <= cur)
+                continue;                       /* already covered */
+            if (rg[i].off > cur) {
+                if (absorb_emit_zeros(v, &ents, &nents, cur, rg[i].off - cur,
+                                      zcache, &nzcache, p) != 0) {
+                    free(rg);
+                    goto out;
+                }
+                cur = rg[i].off;
+            }
+            if (end <= cur)
+                continue;
+            rc2 = absorb_copy_range(v, rg[i].from_stage ? src : rsrc, &ents,
+                                    &nents, cur, end - cur, p);
+            if (rc2 != 0) {
+                free(rg);
+                goto out;
+            }
+            cur = end;
+        }
+        if (cur < file_size) {
+            if (absorb_emit_zeros(v, &ents, &nents, cur, file_size - cur,
+                                  zcache, &nzcache, p) != 0) {
+                free(rg);
                 goto out;
             }
         }
+        free(rg);
     }
-    fclose(rl);
 
     if (!ents) {
         if (!p->why[0])
@@ -782,46 +948,8 @@ static int copy_one_extent(FILE *in, FILE *out, uint64_t off, uint64_t len,
     return 0;
 }
 
-/* Copy `nbytes` from `src` (opened here) to `dst`, fsync, close. Returns 0. */
-static int copy_file_range_to(const char *src, const char *dst, uint64_t nbytes)
-{
-    FILE *in, *out;
-    unsigned char buf[1 << 20];
-    uint64_t left = nbytes;
-    int rc = 0;
-
-    in = fopen(src, "rb");
-    if (!in)
-        return -1;
-    out = fopen(dst, "wb");
-    if (!out) {
-        fclose(in);
-        return -1;
-    }
-    while (left && rc == 0) {
-        size_t want = left > sizeof buf ? sizeof buf : (size_t)left;
-        size_t got = fread(buf, 1, want, in);
-        if (got == 0) {
-            rc = -1;
-            break;
-        }
-        if (fwrite(buf, 1, got, out) != got) {
-            rc = -1;
-            break;
-        }
-        left -= got;
-    }
-    /* The prefix is the only copy of those bytes once mkfs runs, so it has to be
-     * on the device before mkfs is started, not in the page cache. */
-    if (rc == 0 && fflush(out) != 0)
-        rc = -1;
-    if (rc == 0 && fsync(fileno(out)) != 0)
-        rc = -1;
-    if (fclose(out) != 0 && rc == 0)
-        rc = -1;
-    fclose(in);
-    return rc;
-}
+/* copy_file_range_to() was removed 2026-11-28: publish builds the file from
+ * absorb_copy_range/absorb_emit_zeros, and this helper had no caller. */
 
 /* Copy the prefix and every reserved range of `target` into a sparse `stage` file,
  * at their own offsets. This is the step that makes the whole operation safe: after
@@ -922,17 +1050,10 @@ int absorb_commit(const char *target, const char *out_name,
                  "block 0 without a copy of it", target);
         return -1;
     }
-    if (p->free_blocks < p->used_blocks) {
-        snprintf(p->why, sizeof p->why,
-                 "%s: %llu block(s) are used and only %llu are free -- the "
-                 "absorbed copy has nowhere to live", target,
-                 (unsigned long long)p->used_blocks,
-                 (unsigned long long)p->free_blocks);
-        return -1;
-    }
-
-    /* 2. the reserve list is written first: mkfs needs it, and it must exist on
-     *    disk before anything is destroyed. */
+    /* 2. the reserve list is written first: mkfs needs it, it must exist on disk
+     *    before anything is destroyed, AND it is what fills p->used_blocks /
+     *    p->free_blocks. The space check below used to run before this call and
+     *    compared two zeros -- see the measured note in INCIDENTS.md. */
     if (absorb_write_reserve_list(target, p, reserve_list) <= 0) {
         if (!p->why[0])
             snprintf(p->why, sizeof p->why,
@@ -940,7 +1061,23 @@ int absorb_commit(const char *target, const char *out_name,
         return -1;
     }
 
-    /* 3. stage the source bytes OUTSIDE the device, before mkfs touches it. This
+    /* 3. there must be room for the copy. The numbers come from the reserve list
+     *    just written: the `used` blocks are the ones mkfs will RESERVE, so the
+     *    bytes that publish copies back from the stage have to fit in what is
+     *    left. Before 2026-11-28 this compared zeros and never fired; an 88%-full
+     *    ext4 image went on to have its superblock overwritten and then failed
+     *    with "no room for 257 more blocks". */
+    if (p->free_blocks < p->used_blocks) {
+        snprintf(p->why, sizeof p->why,
+                 "%s: %llu block(s) used, only %llu free -- an in-place adoption "
+                 "needs the used bytes to fit in the free space (a target more "
+                 "than half full cannot be adopted in place)", target,
+                 (unsigned long long)p->used_blocks,
+                 (unsigned long long)p->free_blocks);
+        return -1;
+    }
+
+    /* 4. stage the source bytes OUTSIDE the device, before mkfs touches it. This
      *    is the step that makes the operation safe; see absorb_stage's note for the
      *    measured failure of the alternative. */
     snprintf(prefix, sizeof prefix, "%s.absorb-stage", target);
@@ -953,7 +1090,7 @@ int absorb_commit(const char *target, const char *out_name,
         return -1;
     }
 
-    /* 4. build the volume over the old filesystem, with its used ranges reserved */
+    /* 5. build the volume over the old filesystem, with its used ranges reserved */
     snprintf(cmd, sizeof cmd, "%s \"%s\" --reserve \"%s\" --size-bytes %llu",
              mkfs_bin, target, reserve_list, (unsigned long long)p->bytes);
     rc = system(cmd);
@@ -965,7 +1102,7 @@ int absorb_commit(const char *target, const char *out_name,
         return -1;
     }
 
-    /* 5. publish from the STAGE: a stable reference, independent of whatever the
+    /* 6. publish from the STAGE: a stable reference, independent of whatever the
      *    allocator did to the device in step 4 */
     ino = absorb_publish(target, out_name ? out_name : p->out_name, prefix, prefix,
                          reserve_list, p->prefix_blocks, p->bytes, p);
@@ -975,7 +1112,7 @@ int absorb_commit(const char *target, const char *out_name,
         return -1;
     }
 
-    /* 6. the prefix copy is no longer needed: the bytes it held are inside
+    /* 7. the prefix copy is no longer needed: the bytes it held are inside
      *    old.<fs> now, and the volume says so only after a flush. */
     (void)unlink(prefix);
     return 0;

@@ -80,6 +80,44 @@ grep -q "adopting part.ext4 in place" commit.log && pass "commit reported the ad
 [ -f part.ext4.absorb-stage ] && fail "the staging file was left behind" \
     || pass "the staging copy was removed"
 
+echo "== leg 1b: the VOLUME fsck accepts what publish wrote"
+"$B/invf-fsck" part.ext4 > vfsck.log 2>&1
+if grep -qE 'DAMAGED' vfsck.log; then
+    grep -E 'recipe|cover|inode ' vfsck.log | head -3
+    fail "invf-fsck calls the freshly absorbed volume DAMAGED"
+fi
+pass "invf-fsck: $(grep -E '^OK|^CLEAN|DAMAGED' vfsck.log | tail -1)"
+"$B/invf-verify" --deep part.ext4 > vdeep.log 2>&1
+[ $? = 0 ] && pass "invf-verify --deep: $(tail -1 vdeep.log)" \
+    || { tail -3 vdeep.log; fail "the absorbed volume fails a deep verify"; }
+
+echo "== leg 1c: a target BIGGER than the filesystem is tiled, not gapped"
+# The recipe must TILE [0,size): a gap decodes into malloc'd-but-unwritten bytes, so
+# fsck refuses it and a read only looks like zeros because fresh pages happen to be.
+# This is the case that shipped broken -- an image grown before adoption, which is
+# also how a device that is more than half full gets adopted at all.
+truncate -s 64M grow.ext4
+mkfs.ext4 -q -F grow.ext4 || fail "mkfs grow.ext4"
+mount -o loop grow.ext4 "$W/mnt" || fail "mount grow.ext4"
+head -c $((40 * 1024 * 1024)) /dev/urandom > "$W/mnt/inner.bin"
+printf 'grown\n' > "$W/mnt/notes.txt"
+sync; umount "$W/mnt"
+truncate -s 200M grow.ext4            # the extra tail is free device space
+GSHA=$(sha256sum grow.ext4 | cut -d' ' -f1)
+"$B/invf-absorb" commit grow.ext4 grow.list > grow.log 2>&1 \
+    || { tail -3 grow.log; fail "commit on a grown target"; }
+"$B/invf-fsck" grow.ext4 > gfsck.log 2>&1
+if grep -q DAMAGED gfsck.log; then
+    grep -E 'cover|recipe' gfsck.log | head -2
+    fail "grown target: fsck DAMAGED (a gap in the recipe)"
+fi
+pass "grown target: fsck accepts the result"
+"$B/invf-cat" grow.ext4 old.ext4 grow-out.ext4 >/dev/null 2>&1 \
+    || fail "cannot read old.ext4 back from the grown target"
+[ "$(sha256sum grow-out.ext4 | cut -d' ' -f1)" = "$GSHA" ] \
+    && pass "grown target: 200 MiB read back byte-identically" \
+    || fail "grown target: read-back differs"
+
 echo "== leg 2: byte identity"
 "$B/invf-cat" part.ext4 old.ext4 > got.ext4 || fail "cannot read old.ext4 back"
 GOT_SIZE=$(stat -c %s got.ext4 2>/dev/null || echo 0)
@@ -104,23 +142,35 @@ else
     echo "SKIP (loud): could not mount the extracted image read-only"
 fi
 
-echo "== leg 5: a source with no room is refused by name"
+echo "== leg 5: a source with no room is refused BEFORE anything is touched"
 truncate -s 64M tight.ext4
 mkfs.ext4 -q -F tight.ext4
 mount -o loop tight.ext4 "$W/mnt" || { echo "FAIL: mount tight"; exit 1; }
 head -c 60000000 /dev/zero | tr '\0' 'z' > "$W/mnt/fill.bin"   # ~90% used, no room
 sync; umount "$W/mnt"
+BEFORE=$(sha256sum tight.ext4 | cut -d' ' -f1)
 "$B/invf-absorb" commit tight.ext4 tight.list > tight.log 2>&1
 if [ $? = 0 ]; then
     fail "the commit succeeded on a source with no free space (it must refuse)"
 else
-    grep -qiE "free|there is nothing to absorb|refus" tight.log \
-        && pass "refused by name: $(grep -iE 'free|refus' tight.log | head -1)" \
-        || { cat tight.log; fail "refused, but said nothing about why"; }
-    # The staging file must REMAIN: mkfs may already have written block 0, so until
-    # the volume is verified this copy is the only intact source. That is the
-    # recovery guarantee, not litter -- and the tool says so when it refuses.
-    [ -f tight.ext4.absorb-stage ]         && pass "the staging copy was kept: it is the only intact source from here"         || fail "the staging copy was removed after a failed mkfs -- the source is gone"
+    # Both numbers in the message: the check that guards this compared two ZEROS
+    # until 2026-11-28 (the map that fills them was written after it), so mkfs ran
+    # over a live source and the failure arrived as "no room for 257 more blocks".
+    # Grepping for the word "free" would have passed on that message too.
+    grep -qE '[0-9]+ block\(s\) are used and only [0-9]+ are free' tight.log \
+        && pass "refused by name: $(grep -oE '[0-9]+ block\(s\) are used and only [0-9]+ are free' tight.log | head -1)" \
+        || { cat tight.log; fail "refused, but the message does not name used and free"; }
+    AFTER=$(sha256sum tight.ext4 | cut -d' ' -f1)
+    [ "$BEFORE" = "$AFTER" ] \
+        && pass "the source was not touched at all (sha256 unchanged)" \
+        || fail "the source changed while being REFUSED -- the space check ran too late"
+    # Refusing before staging means no 64 MiB staging file is created for nothing.
+    [ -f tight.ext4.absorb-stage ] \
+        && fail "a staging copy was left behind on a refusal that happens before staging" \
+        || pass "no staging copy was created (nothing had been staged yet)"
+    e2fsck -fn tight.ext4 > fsck-tight.log 2>&1 \
+        && pass "the source is still a readable filesystem" \
+        || { tail -3 fsck-tight.log; fail "the refused source no longer passes e2fsck"; }
 fi
 
 echo
