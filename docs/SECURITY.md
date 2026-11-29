@@ -280,5 +280,39 @@ local/remote x opt-in/opt-out x good/bad-ABI/crashing/hanging .so).
 
 ### Crash safety
 
-InvariantFS is not crash-safe against arbitrary power loss. Crash recovery
-works for normal shutdown. See `test-flakey.sh` for power-loss soak tests.
+**What is asserted, and against which failure model.** `tools/test-flakey.sh`
+(Legs 1-8, tier `make flakey`, root + device-mapper) injects the failures a
+`kill -9` cannot: writes acknowledged and then DROPPED (a lying write cache /
+a power cut at a random writeback point), full error windows (device off the
+bus), and - Legs 7/8 - `kill -9` with no clean close followed by
+`drop_caches`, which is the page-cache surrogate for a power cut. Under that
+model the engine must reconcile to:
+
+* every readable file is BIT-EXACT - never silently wrong bytes;
+* an unreadable file fails LOUDLY (`EIO` from FUSE, `CORRUPT` from
+  `invf-verify --deep`), and the recovery ladder
+  (auto-recover -> rollback -> `fsck -f` -> re-seal) leaves fsck structurally
+  clean;
+* storm-time writes end up COMPLETE-OR-ABSENT, never torn garbage;
+* a file rewritten in place is the complete OLD or the complete NEW content,
+  never a splice;
+* the seal layer is either complete (parity verifies) or absent, with
+  `verify --deep` reporting which.
+
+Those properties are the guarantee. `python3 tools/flakey/soak.py` and
+`tools/test-fence-doom-doubleretire.sh` extend the same model to random
+operation sequences.
+
+**Not asserted: real hardware.** The guarantee above is a statement about the
+injected model, not about every drive. A real power cut adds things the model
+does not reproduce: controller cache contents that the drive was supposed to
+have flushed, PHY/link errors, sector-level write tearing inside a 4 KiB block,
+and drives that reorder barriers. `soak-flakey` in CI is also
+`continue-on-error`, so a red soak WARNS and does not gate a merge.
+
+The remaining step is a physical drill on a stand: cut mains power under a
+write load, boot, and check what survived (`tools/powercut-rig.sh` drives
+that loop over a lamp-on-a-photoresistor rig). Until that run exists with its
+artifacts attached, treat the guarantee as the model's: **no silent
+corruption, complete-or-absent, loud failure** - not as "every acknowledged
+write is durable on any drive".
