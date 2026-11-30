@@ -998,15 +998,19 @@ int blkio_flush(blkio *io)
     fd_ok = (io->fd >= 0);
 #endif
 
-    /* Deferral gate. Deliberately AFTER fd_ok: a handle with no descriptor must
-     * never take this skip, because "return 0" would turn a broken descriptor
-     * into a silent success, which is the reason fd_ok exists at all.
+    /* Deferral gate. It requires fd_ok, not merely "comes after it": when the
+     * gate is opened on the strict condition alone, a handle with no descriptor
+     * takes the skip and returns 0, which turns a broken descriptor into a
+     * silent success -- and vol_close, which writes CLEAN only when the flush
+     * reports success, would then claim a durability it never had. blkio_test
+     * pins exactly this ("barrier on a broken fd fails"); the batching default
+     * is what made the path reachable.
      *
      * A deferred flush does NOT advance flushed_gen. That is the safety
      * property: flushed_gen means "a COMPLETED physical flush covers this", so
      * leaving it alone keeps the volume honestly owing durability and the next
      * trigger -- or vol_close -- pays it. */
-    if (!pf_should_flush(io)) {
+    if (fd_ok && !pf_should_flush(io)) {
         io->last_write_ms = pf_now_ms();
         INVFS_PERF_ADD(PERF_FSYNC_DEFERRED, 1);
         return 0;
