@@ -65,15 +65,15 @@ src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
 src/cli/fuse_fs.c:1829:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
 src/cli/fuse_fs.c:2134:SKIP
 src/cli/fuse_fs.c:2508:SKIP
-src/cli/fuse_fs.c:3281:SKIP
-src/cli/fuse_fs.c:3502:SKIP
-src/cli/fuse_fs.c:3557:SKIP
-src/cli/fuse_fs.c:3856:SKIP
-src/cli/fuse_fs.c:4062:SKIP
-src/cli/fuse_fs.c:4149:SKIP
-src/cli/fuse_fs.c:4184:SKIP
-src/cli/fuse_fs.c:4221:SKIP
-src/cli/fuse_fs.c:3270:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3291:SKIP
+src/cli/fuse_fs.c:3512:SKIP
+src/cli/fuse_fs.c:3567:SKIP
+src/cli/fuse_fs.c:3866:SKIP
+src/cli/fuse_fs.c:4072:SKIP
+src/cli/fuse_fs.c:4159:SKIP
+src/cli/fuse_fs.c:4194:SKIP
+src/cli/fuse_fs.c:4231:SKIP
+src/cli/fuse_fs.c:3280:SKIP   # close stamp: re-read the row so a chmod during the open survives it
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP

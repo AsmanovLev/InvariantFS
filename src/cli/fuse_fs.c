@@ -2642,6 +2642,16 @@ static void on_sweep_signal(int sig)
 {
     (void)sig;
     g_sweep_now = 1;
+    /* main installs this handler AFTER vol_open installed the perf-dump one, so
+     * on the daemon `INVFS_PERF_DUMP=1` used to promise a counter dump and
+     * deliver a sweep instead -- the dump never appeared at
+     * INVFS_PERF_DUMP_PATH, and a profiling session had no way to read the
+     * counters of a live mount. Both actions are useful and neither is
+     * destructive, so the handler does both. */
+#ifdef PERF_PROFILING
+    if (invfs_perf_enabled)
+        invfs_perf_dump("SIGUSR1");
+#endif
 }
 
 /* WP134: a USR1 / user.invfs.sweep pass arms the same rollback window the
