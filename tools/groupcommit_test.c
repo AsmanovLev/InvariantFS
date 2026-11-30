@@ -791,6 +791,12 @@ static void *t5_worker(void *arg)
 
 int main(int argc, char **argv)
 {
+    /* These legs assert EXACT fsync counts (t8: 5 fences for 200 appends,
+     * t9: 42, t10: 3..40), so they have to pin the policy they measure. The
+     * default batches now, and a deferred flush reports 0 fences for a run
+     * that is supposed to produce five -- measured as 8 failures in shard 1. */
+    setenv("INVFS_COMMIT_STRICT", "1", 1);
+
     const char *dir = (argc > 1) ? argv[1] : "/tmp";
     pthread_t th[T5_THREADS];
     blkio t5io;
