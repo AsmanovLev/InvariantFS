@@ -1130,10 +1130,41 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
         else
             all_pba = 0;
     }
-    if (need_map && !(all_pba && vol_pba_is_ready(v))) {
+    if (need_map && !vol_pba_is_ready(v)) {
         if (getenv("INVFS_DEBUG_RETIRE"))
             fprintf(stderr, "[retire] path=REBUILD need_map=%d all_pba=%d ready=%d\n",
                     need_map, all_pba, vol_pba_is_ready(v));
+        /* WP-IO-LOCK: the walk is now paid ONCE, in the warmup thread,
+         * instead of once per batch on this path.
+         *
+         * The rebuild landed here because lazy_reclaim=1 does not maintain
+         * the map incrementally, so the counts in hand over-count and
+         * free_recipe_level's `pba_ref_count(pba) == 0` gate refuses exactly
+         * the blocks an entry was staged to give back. That is a LEAK, not a
+         * wrong free -- the safe direction -- and paying a whole-namespace
+         * walk for it measured 4.8 s per rebuild and 0.55 s per small file
+         * on a grown volume (100 files: 72.58 s inside 15 rebuilds;
+         * impl_docs/BENCH-OPTIMISATION.md).
+         *
+         * Waiting for the warmup thread is the same walk, the same exact
+         * answer, off this thread: pba_ref_ensure under nice(19), already
+         * started at mount under lazy_reclaim=1, so the first drain waits
+         * for a walk that is usually already running and every later drain
+         * finds the map ready and pays nothing at all.
+         *
+         * Dropping the batch instead (the first cut of this change) is NOT
+         * equivalent and must not come back: the freed blocks stay allocated
+         * and invf-fsck calls the volume damaged where the dedupe suite
+         * expects clean -- a deferral leaks space that nothing collects
+         * before a sweep. Once the map is exact, the free loop below serves
+         * BOTH forms: pba-form through the REPLAY branch (one -1 per
+         * occurrence), recipe-form through free_recipe_level (vol_ast.c:374,
+         * one -1 per unique pba, free only at 0). Readiness is what makes
+         * that provable: on && !stale means every count came from the live
+         * set and nothing has been published behind it.
+         *
+         * INVFS_RETIRE_SYNC_REBUILD=1 restores the synchronous rebuild for an
+         * A/B on any machine; the knob below is the only difference. */
         /* lazy_reclaim means "the map is NOT maintained incrementally", not
          * "it can be trusted without a rebuild": every -1 in the unlink and
          * write paths is skipped under it (vol_dirs.c, vol_sweep.c:1500), so
@@ -1152,33 +1183,63 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
          * from the live set, so a block a live recipe names keeps count >= 1
          * and is spared here. The drain runs at a fence or at close, so this
          * walk is off the write hot path; lazy_reclaim keeps the MOUNT instant,
-         * which is what it is for. */
-        pba_ref_reset(v);
-        /* WP-LEG5-REBUILD-FAILED: the return value matters. A rebuild that
-         * could not complete leaves an EMPTY (or partial) map, and the free
-         * loop below then reads pba_ref_count() == 0 for every block -- which
-         * is the wrong-free direction this map exists to prevent. "Never free\n         * on doubt" has to be enforced here, at the only place where the doubt
-         * is created: drop the batch (the blocks leak to the orphan collector,
-         * which is the safe direction) and say so once. */
-        if (pba_ref_ensure(v) != 0) {
-            static int warned;
-            if (DBG_RETIRE() || !warned) {
-                fprintf(stderr, "invfs: retire: the reference map could not be "
-                        "rebuilt (a live row would not read), so %zu stale "
-                        "retire entr%s stay allocated rather than risk freeing "
-                        "blocks a live recipe names\n", n,
-                        n == 1 ? "y" : "ies");
-                warned = 1;
+         * which is what it is for.
+         *
+         * WP-RETIRE-WAIT: the walk is still paid, but ONCE and in the warmup
+         * thread instead of once per batch on this path. Dropping the batch
+         * instead (measured, and what the first cut of this change did) is NOT
+         * equivalent: the freed blocks stay allocated, and invf-fsck calls the
+         * volume damaged where the dedupe suite expects clean -- the deferral
+         * leaks space that nothing collects before a sweep. Waiting keeps the
+         * exact answer the rebuild gave, with the walk off this thread. */
+        if (!getenv("INVFS_RETIRE_SYNC_REBUILD")) {
+            vol_pba_warmup_start(v);
+            vol_pba_warmup_wait(v);
+            if (!vol_pba_is_ready(v)) {
+                static int warned_w;
+                if (DBG_RETIRE() || !warned_w) {
+                    fprintf(stderr, "invfs: retire: the reference map is not "
+                            "built and the warmup did not produce it, so %zu "
+                            "entr%s stay allocated rather than risk freeing "
+                            "blocks a live recipe names\n", n,
+                            n == 1 ? "y" : "ies");
+                    warned_w = 1;
+                }
+                for (i = 0; i < n; i++)
+                    dl_retire_free_ent(&list[i]);
+                free(list);
+                return;
             }
-            for (i = 0; i < n; i++)
-                dl_retire_free_ent(&list[i]);
-            free(list);
-            return;
+        } else {
+            pba_ref_reset(v);
+            /* WP-LEG5-REBUILD-FAILED: the return value matters. A rebuild that
+             * could not complete leaves an EMPTY (or partial) map, and the free
+             * loop below then reads pba_ref_count() == 0 for every block -- which
+             * is the wrong-free direction this map exists to prevent. "Never free\n         * on doubt" has to be enforced here, at the only place where the doubt
+             * is created: drop the batch (the blocks leak to the orphan collector,
+             * which is the safe direction) and say so once. */
+            if (pba_ref_ensure(v) != 0) {
+                static int warned;
+                if (DBG_RETIRE() || !warned) {
+                    fprintf(stderr, "invfs: retire: the reference map could not be "
+                            "rebuilt (a live row would not read), so %zu stale "
+                            "retire entr%s stay allocated rather than risk freeing "
+                            "blocks a live recipe names\n", n,
+                            n == 1 ? "y" : "ies");
+                    warned = 1;
+                }
+                for (i = 0; i < n; i++)
+                    dl_retire_free_ent(&list[i]);
+                free(list);
+                return;
+            }
         }
         /* WP630-OWN-REFS: the rebuild counted the LIVE rows; the entries in
          * `list` are the rows that no longer exist. Charge what they still
          * own before the -1s land, or each -1 discharges a survivor's
-         * reference (measured: leg 2 of the fence-doom suite). */
+         * reference (measured: leg 2 of the fence-doom suite).  Runs after
+         * EITHER build (the warmup walk and the synchronous rebuild count the
+         * same thing), so the charge has to stay outside both. */
         {
             int bad = 0;
             for (i = 0; i < n && !bad; i++) {
@@ -1230,11 +1291,12 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
             }
         }
     } else if (need_map) {
-        /* WP-IO-LOCK: replay the retire instead of rebuilding. Every entry
-         * here is PBA-FORM (the commit/remap/dedupe/migrate shape: the exact
-         * superseded set, one entry per old AST block entry, TEXT recorded as
-         * 0 -- see vol_write.c's old_pbas), and the map is READY, which is
-         * what makes this provable rather than hopeful:
+        /* WP-IO-LOCK: replay the retire instead of rebuilding. Reached only
+         * with a READY map (the branch above took every other case), and the
+         * entries it acts on are PBA-FORM: the commit/remap/dedupe/migrate
+         * shape, the exact superseded set, one entry per old AST block entry,
+         * TEXT recorded as 0 -- see vol_write.c's old_pbas. The map being
+         * READY is what makes this provable rather than hopeful:
          *
          *   - the commit applied +1 for every segment the NEW recipe names
          *     and then pba_ref_validate(v) cleared the stale mark;

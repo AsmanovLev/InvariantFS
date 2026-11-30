@@ -1777,3 +1777,52 @@ Not covered by this measurement, and therefore still unproven either way: a
 rewrite **through the mounted FUSE path** (needs root to mount), and rewrite-heavy
 workloads where the retiring version is superseded by a *different* inode.
 Recorded so the next reader does not re-open the claim without adding those.
+
+## The retire drain rebuilt the whole `pba_ref` map per batch (2026-11-30)
+
+**Measured on the stand** (i5-10100, dual-device volume 2.1 TB, 259 769 records,
+~65k of them live after a test storm), 100 small files written through the FUSE
+mount, `make PERF=1` + `INVFS_PERF_DUMP=1`:
+
+| counter | value |
+|---|---|
+| wall, 100 files | **54.8 s** (0.55 s/file) |
+| `pba_ref rebuild ns` | **72.58 s** inside **15 rebuilds** (4.8 s each) |
+| `sweep file ns` | 36.4 s over 470 files (77 ms each, max 385 ms) |
+| `fsync calls` | 4 (commit batching works) |
+| `vmux write bytes` | 23 KB/file |
+
+The same storm with `INVFS_LAZY_RECLAIM=0` (the map maintained incrementally,
+built once at open) took **6.1 s — 61 ms/file, 9x faster**, and paid **~5 min of
+mount** for the one-time build over the bloated record table. So neither default
+was right for a grown volume, and the cost in both is work proportional to the
+table, inside `g_io_lock`.
+
+**Cause.** Under `lazy_reclaim=1` the map's counts are not maintained (`-1`s are
+skipped in the unlink/write paths), so an exact map can only be produced by
+re-walking the namespace. `dl_retire_free_list` did that synchronously whenever a
+batch contained a recipe-form entry — the normal shape of a file delete — even
+when a ready map was in hand, because the condition was
+`!(all_pba && vol_pba_is_ready(v))`. 15 rebuilds per 100 files follow directly.
+
+**Fix.** The drain now waits for the warmup thread (`pba_ref_ensure` under
+`nice(19)`, already started at mount) instead of walking the namespace itself:
+one walk per session, off the write path, and every later drain finds the map
+ready and pays nothing. Recipe-form entries then go straight to
+`vol_free_recipe_blocks` — `free_recipe_level` does its own `-1` per unique pba
+and frees only at 0, which needs the map *exact*, not freshly built.
+`INVFS_RETIRE_SYNC_REBUILD=1` restores the old synchronous rebuild for an A/B.
+
+**Rejected on measurement, not taste.** The first cut *dropped* the batch and let
+the blocks leak to the orphan collector. `invf-dedupe_test` went red on
+`invf-fsck clean on image after dedupe`: the freed blocks stayed allocated and
+fsck calls that damage, where the suite expects clean. A deferral that nothing
+collects before a sweep is not the safe direction — it is only a quieter one.
+Waiting keeps the exact answer the rebuild gave.
+
+**Still open (same class, measured, not yet changed):** the record table itself.
+259 769 records for ~65k live files, `df` 7.5 GB against 1.8 GB after a clean
+install, and every whole-table walk pays for it. An offline
+`invf-sweep --compact` needs an initramfs mode that does not mount the volume
+(`invfs.tools=1`, proposed in `tools/initramfs-init.sh`); once the table is back
+to ~65k both the warmup walk and the mount-time build shrink by ~4x.
