@@ -303,6 +303,21 @@ Those properties are the guarantee. `python3 tools/flakey/soak.py` and
 `tools/test-fence-doom-doubleretire.sh` extend the same model to random
 operation sequences.
 
+**The default commit window (since the batching default).** `blkio_flush` used
+to fsync on every flush, which measures ~7 fsync per file; on an HDD-class volume
+that is ~1 MB/s and made `emerge-webrsync` unable to finish a Portage tree in ten
+minutes, while the same import with batching ran at ~30 MB/s. The default is now
+bounded batching: 1 GiB of dirty bytes, 1000 ms of write age, or 500 ms of idle,
+whichever comes first. The honest reading is:
+
+* a power cut can lose **up to the last second** of acknowledged writes;
+* the volume still reconciles to CLEAN, because the delta is the journal the
+  recovery path replays - what changes is how much of the most recent work
+  survives, never whether the structure is consistent;
+* anything that asserts power-cut durability must set `INVFS_COMMIT_STRICT=1`
+  to restore fsync-per-flush. `INVFS_COMMIT_MS`/`INVFS_COMMIT_BYTES`/
+  `INVFS_COMMIT_IDLE_MS` tune the window in either direction.
+
 **Not asserted: real hardware.** The guarantee above is a statement about the
 injected model, not about every drive. A real power cut adds things the model
 does not reproduce: controller cache contents that the drive was supposed to

@@ -902,14 +902,31 @@ void blkio_force_flush(blkio *io)
     if (io) io->force_flush = 1;
 }
 
-/* Environment so that every tool inherits the policy without a new argument on
- * every CLI:
- *   INVFS_COMMIT_STRICT=1    fsync every flush (the default)
+/* Commit policy, shared by every tool through the environment.
+ *
+ * The DEFAULT batches now. Strict fsync-per-flush measured ~7 fsync per file
+ * (see the import note above), which is invisible on NVMe and unusable on an
+ * HDD-class volume: a 1.2 GB stage3 import ran at ~1 MB/s, and `emerge-webrsync`
+ * could not finish a Portage tree in ten minutes. Batching took the same import
+ * to ~30 MB/s.
+ *
+ * The default window is bounded, so this is a durability statement, not just a
+ * speed knob: a power cut can lose at most the last second of writes (1 GiB of
+ * dirty bytes, or 1000 ms of write age, or 500 ms of idle). The volume still
+ * recovers to CLEAN because the delta is the journal the recovery path replays;
+ * what changes is how much of the most recent work survives, never whether the
+ * structure is consistent.
+ *
+ *   INVFS_COMMIT_STRICT=1    fsync every flush (the old default; use it in any
+ *                            test that asserts power-cut durability)
  *   INVFS_COMMIT_NONE=1      never sync before close
  *   INVFS_COMMIT_BYTES=16    bare number = MiB; 4K / 512K / 1M / 1G accepted
  *   INVFS_COMMIT_MS=1000     wall-clock bound
  *   INVFS_COMMIT_IDLE_MS=500 idle bound
  */
+#define PF_COMMIT_BYTES_DEFAULT   (1024ull << 20)   /* 1 GiB of dirty bytes */
+#define PF_COMMIT_MS_DEFAULT      1000ull
+#define PF_COMMIT_IDLE_MS_DEFAULT 500ull
 void blkio_apply_env_policy(blkio *io)
 {
     const char *v;
@@ -931,7 +948,16 @@ void blkio_apply_env_policy(blkio *io)
     if ((v = getenv("INVFS_COMMIT_MS"))      && *v) t = (uint64_t)strtoull(v, NULL, 10);
     if ((v = getenv("INVFS_COMMIT_IDLE_MS")) && *v) d = (uint64_t)strtoull(v, NULL, 10);
 
-    if (b || t || d) blkio_set_commit(io, b, t, d);
+    if (b || t || d) {
+        blkio_set_commit(io, b, t, d);
+        return;
+    }
+
+    /* No knob given: batch, don't fsync every flush. Leaving the zeros in place
+     * is what "strict" means to pf_should_flush(), and that default made a
+     * rootfs on a spinning volume crawl at ~1 MB/s. */
+    blkio_set_commit(io, PF_COMMIT_BYTES_DEFAULT,
+                     PF_COMMIT_MS_DEFAULT, PF_COMMIT_IDLE_MS_DEFAULT);
 }
 
 /* 1 = a real fsync must happen now. */
