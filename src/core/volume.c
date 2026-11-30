@@ -4090,10 +4090,32 @@ int vol_zone_free(invfs_volume *v, uint64_t *raw_free, uint64_t *raw_total,
  * then maintains incrementally. */
 static uint64_t zone_count_free(invfs_volume *v, uint64_t start, uint64_t len)
 {
-    uint64_t i, free = 0;
-    for (i = start; i < start + len && i < v->sb.total_blocks; i++)
-        if (!bit_get(v->bitmap, i))
-            free++;
+    /* Counted a block at a time, this is the whole bitmap: 4 calls per open and
+     * one bit_get() per block -- measured 1.7 s on a 300 GB volume against
+     * 43 ms on 2 GB, i.e. the open cost scaling with the volume rather than
+     * with the work. The same count is done 8 blocks per iteration here, with
+     * popcount on a whole byte; the result is identical (INVFS_ALLOW... no
+     * behaviour change), the loop is 8x shorter and reads the bitmap
+     * sequentially instead of touching one byte per block. */
+    uint64_t i, free = 0, end = start + len;
+
+    if (end > v->sb.total_blocks) end = v->sb.total_blocks;
+    if (start >= end) return 0;
+
+    i = start;
+    while (i < end && (i & 7u)) {              /* head: partial first byte */
+        if (!bit_get(v->bitmap, i)) free++;
+        i++;
+    }
+    while (i + 8 <= end) {                     /* body: one byte, eight blocks */
+        uint8_t byte = __atomic_load_n(&v->bitmap[i >> 3], __ATOMIC_RELAXED);
+        free += 8u - (uint64_t)__builtin_popcount((unsigned)byte);
+        i += 8;
+    }
+    while (i < end) {                          /* tail */
+        if (!bit_get(v->bitmap, i)) free++;
+        i++;
+    }
     return free;
 }
 
