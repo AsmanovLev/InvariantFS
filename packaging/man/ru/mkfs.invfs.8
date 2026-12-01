@@ -1,0 +1,41 @@
+.\" translated from 7cef90f -- английская версия нормативна
+.TH MKFS.INVFS 8 "2026-10" "InvariantFS" "System Administration"
+.SH NAME
+mkfs.invfs \- создать том InvariantFS (интерфейс для mkfs(8))
+.SH СИНТАКСИС
+.B mkfs.invfs
+.RB [ \-V ]
+.RB [ \-v ]
+.RB [ \-q ]
+.I device
+.RI [ size_gb ]
+.br
+.B mkfs.invfs
+.RB [ \-V ]
+.RB [ \-v ]
+.RB [ \-q ]
+.I dev0 size0_gb dev1 size1_gb
+.SH ОПИСАНИЕ
+.B mkfs.invfs
+служит стандартной точкой входа для
+.BR mkfs (8)
+с типом файловой системы
+.BR invfs .
+Она передаёт аргументы команде
+.BR invf-mkfs :
+одно устройство (или образ) и необязательный размер в гигабайтах либо два
+устройства dev0 и dev1 с отдельным размером для каждого.
+.PP
+Опции метки и UUID
+.RB ( \-L ,
+.BR \-U )
+отклоняются с ошибкой: формат v0 хранит сгенерированный UUID тома, но не имеет
+поля метки. Если молча пропустить
+.B \-L ,
+запись fstab с
+.B LABEL=
+впоследствии не найдёт том.
+.SH СМ. ТАКЖЕ
+.BR invf-mkfs (8),
+.BR mkfs (8),
+.BR invarifs (7)

@@ -28,6 +28,25 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MAN="$ROOT/packaging/man"
 VERBOSE="${1:-}"
 
+# roff -> plain text.  Two escapes matter and they are NOT the same:
+#   \c  joins the next line (deleting the backslash glues a stray letter on) --
+#       that is how "--probe-uuid\c" once read as "--probe-uuidc" and produced a
+#       false "the translation lost a flag" red;
+#   \-  is an escaped hyphen and must become '-'.
+# python3 on a developer Windows box can be the Microsoft Store stub, so the
+# interpreter is resolved once (CI has python3; the author's box needs python).
+PYBIN="${PYTHON:-}"
+[ -n "$PYBIN" ] || PYBIN=$(command -v python3 || command -v python || true)
+[ -n "$PYBIN" ] || { echo "check-man-coverage: no python interpreter"; exit 1; }
+
+roff_plain() {
+    "$PYBIN" - "$1" <<'PYX'
+import sys
+t = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+sys.stdout.write(t.replace("\c", "").replace("\-", "-"))
+PYX
+}
+
 # tool -> sources that own its option parsing, and its man page
 map() {
     case "$1" in
@@ -64,7 +83,7 @@ for t in $TOOLS; do
     # hyphens (\-\-deep), so comparing raw text produces false gaps -- measured:
     # --verify-seal and --stale-mode were reported missing while both are
     # documented.  Normalise the page first, then compare whole option names.
-    norm=$(sed -e "s/[\]//g" "$page")   # 134 = backslash, avoids tr's escaping warning
+    norm=$(roff_plain "$page")
     opts=$(grep -oE '"--[a-z][a-z0-9-]*"' "$src" | tr -d '"' | sort -u)
     missing=""
     for o in $opts; do
@@ -111,7 +130,7 @@ for ru in "$MAN"/ru/*.[178]; do
     base=$(basename "$ru")
     en="$MAN/$base"
     [ -f "$en" ] || { echo "RU: $base has no English source"; continue; }
-    en_n=$(tr -d '\' < "$en"); ru_n=$(tr -d '\' < "$ru")
+    en_n=$(roff_plain "$en"); ru_n=$(roff_plain "$ru")
     ef=$(grep -oE -- '--[a-z][a-z0-9-]*' <<<"$en_n" | sort -u)
     rf=$(grep -oE -- '--[a-z][a-z0-9-]*' <<<"$ru_n" | sort -u)
     ev=$(grep -oE 'INVFS_[A-Z0-9_]+' <<<"$en_n" | sort -u)

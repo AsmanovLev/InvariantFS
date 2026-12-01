@@ -1,0 +1,61 @@
+.\" translated from 7cef90f -- английская версия нормативна
+.TH MOUNT.INVFS 8 "2026-10" "InvariantFS" "System Administration"
+.SH NAME
+mount.invfs \- смонтировать том InvariantFS (вспомогательная команда mount(8))
+.SH СИНТАКСИС
+.B mount.invfs
+.I device dir
+.RB [ \-o
+.IR opts ]
+.RB [ \-r ]
+.RB [ \-v ]
+.RB [ \-n ]
+.RB [ \-s ]
+.RB [ \-f ]
+.SH ОПИСАНИЕ
+.B mount.invfs
+служит вспомогательной командой для
+.BR mount (8)
+с типом файловой системы
+.BR invfs ,
+поэтому записи fstab и команда
+.B "mount \-t invfs"
+работают без явного указания демона.
+Она преобразует вызов в
+.B "invf-fuse [-o opts] device dir"
+и сообщает об успехе после появления точки монтирования в
+.I /proc/mounts\c
+\&.
+.PP
+Опции из
+.B \-o
+передаются демону,
+.B \-r
+добавляет опцию
+.B ro
+,
+.B \-f
+выводит команду запуска демона без её выполнения,
+.B \-n
+и
+.B \-s
+принимаются и игнорируются (FUSE при монтировании никогда не меняет mtab).
+При неизвестных опциях монтирование завершается ошибкой. Молча они не отбрасываются.
+.SH ПРИМЕР
+.EX
+/dev/sda4    /      invfs  defaults          0 1
+/dev/sdb1    /data  invfs  noautopack,ro     0 2
+.EE
+.PP
+В примере указаны пути к устройствам, поскольку
+.BR blkid (8)
+пока не распознаёт сигнатуру суперблока InvariantFS, и поиск по
+.B UUID=
+не находит том. Для определения томов initramfs использует
+.B invf-fuse --probe-uuid\c
+\&.
+.SH СМ. ТАКЖЕ
+.BR invf-fuse (8),
+.BR mount (8),
+.BR fstab (5),
+.BR invarifs (7)
