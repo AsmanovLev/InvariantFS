@@ -520,6 +520,58 @@ jobs:
           [ "$FAIL" = 0 ] || { echo "tsan: a suite failed or a race was reported"; exit 1; }
           echo "tsan: every suite passed with no ThreadSanitizer report"
 
+  # A PRE-TAG REHEARSAL, not the publisher.  release.yml (on a v* tag) is what
+  # publishes, and its `repin` job writes the hashes back into the recipes.  This
+  # job exists so the artifact can be built and its digest read from CI *before*
+  # tagging, on exactly the toolchain the runner has.
+  #
+  # The release artifact is built HERE, never on a developer's box: the
+  # PKGBUILD pins its sha256 and users verify the published file, so the bytes
+  # that get pinned must be the bytes CI produced on a clean runner with a known
+  # toolchain.  This job publishes dist/ as an artifact and prints the digest,
+  # which is what the packaging recipes are pinned against at release time.
+  release-artifact:
+    needs: [scope, engine]
+    if: needs.scope.outputs.full == 'true' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config             libfuse3-dev zlib1g-dev libzstd-dev zstd
+
+      - name: build the release artifact
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "${SIGNING_KEY:-}" ]; then
+            make -j"$(nproc)" && make release SIGNING_KEY="$SIGNING_KEY"
+          else
+            make -j"$(nproc)" && make release
+          fi
+
+      - name: digest, in the log and as an output
+        id: digest
+        run: |
+          set -euo pipefail
+          test -s dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          sum=$(cut -d' ' -f1 dist/SHA256SUMS)
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+          echo "::notice title=release artifact::$(basename dist/*.tar.zst) sha256=$sum"
+          ls -l dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: invfs-release-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
   e2e-full:
     needs: [scope, engine]
     if: needs.scope.outputs.full == 'true'

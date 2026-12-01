@@ -22,6 +22,10 @@ Source0:        %{name}-%{version}.tar.gz
 # needs libfuse3; the Makefile links the zstd/z shared libraries directly
 BuildRequires:  gcc
 BuildRequires:  make
+# install.sh compresses the man pages itself (WITH_GZIP_MAN=1, gzip -9 -n for
+# reproducible bytes) and EXITS 1 when gzip is missing -- which is what failed
+# rpmbuild here, once the zstd problem in front of it was fixed.
+BuildRequires:  gzip
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  fuse3-devel
 BuildRequires:  zlib-devel
