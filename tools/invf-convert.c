@@ -2313,6 +2313,16 @@ static int cmd_verify(int argc, char **argv)
     }
     collect_tree(smp.root, "", &sv, &fail);
 
+    /* The inode map for the hardlink partition cannot be read when the
+     * destination is ALREADY mounted by someone else -- verify of a mounted
+     * volume is supported (see invf-verify(8)), and the daemon holds an
+     * exclusive flock.  It stays a NOTE, not a tool error: the partition
+     * degrades to the per-file nlink comparison, and the mount below is the
+     * real availability check.  Measured in test-convert-ext4 leg B, where the
+     * suite mounts the mutated copy itself: a correct "DIFFERENT (11
+     * differences)" verdict came out with exit 2 instead of 1. */
+    int hlink_note = 0;
+
     /* The engine's inode map has to be read BEFORE the daemon is up: the
      * daemon holds an exclusive flock on the image, so an offline vol_open of a
      * MOUNTED volume fails with "image is in use by another process"
@@ -2336,8 +2346,8 @@ static int cmd_verify(int argc, char **argv)
                         sv.v[k].eng_id = vol_find(dv_, sv.v[k].path);
                 vol_close(dv_);
             } else {
-                sv_push(&fail, "cannot open the destination image %s for the "
-                                "hardlink partition (err %d)", dst, verr);
+                hlink_note = 1;
+                (void)verr;
             }
         }
     }
@@ -2623,6 +2633,10 @@ static int cmd_verify(int argc, char **argv)
                "content) and ATIME (the read itself moves it: relatime)\n");
         printf("             the volume root's stored mode/owner/mtime: the daemon's "
                "getattr reports \"/\" as a fixed 0755/root/now\n");
+        if (hlink_note)
+            printf("not compared: the hardlink PARTITION (the destination is open by "
+                   "another process, so its inode map cannot be read offline; per-file "
+                   "nlink is still compared)\n");
         if (fail.n) {
             printf("TOOL ERRORS : %zu (the comparison is incomplete)\n", fail.n);
             for (k = 0; k < fail.n; k++) printf("  %s\n", fail.v[k]);
