@@ -108,3 +108,4 @@ are gitignored and produced by `make docs`.
 | `impl_docs/INVFS-ARCH.md` | InvariantFS Architecture — Quick Reference |
 | `impl_docs/OPEN-ISSUES.md` | Open Issues and Measured Problems |
 | `impl_docs/design-meta.md` | design-meta — Two-tier metadata: immutable B+-tree base + delta log |
+| man pages, their coverage, and the ru translations | `packaging/man/`, `tools/check-man-coverage.sh`, `tools/man-coverage-allow.txt` | `docs/GLOSSARY.ru.md` (terminology, what is never translated), `docs/man-translate-prompt.md` (the acceptance rules for a translation; the English page is normative and a ru page carries the commit it came from) |
