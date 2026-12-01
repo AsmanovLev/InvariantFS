@@ -22,8 +22,8 @@
 # `make release-sums` prints the line (and the release.yml repin job
 # writes it back automatically after publish):
 pkgname=invfs
-pkgver=0.6.12
-_releasever=0.6.12
+pkgver=0.7.0rc2
+_releasever=0.7.0-rc2
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
 arch=('x86_64' 'aarch64')
@@ -38,7 +38,7 @@ source=("invfs-v$_releasever-$arch.tar.zst")
 # paste ONLY the hash -- a filename in this array fails the build with
 # '<name> is not a valid integrity check' (caught by the ISO install test,
 # which really runs makepkg; CI's arch leg only ever ran package()).
-sha256sums=('af1b5a1da96b7c46e5a8434afb87b798c41941c3a4d628cce4904096a0e4e684')
+sha256sums=('ec19e282142c6719cf89511c00f9f49d2d05da1be32a3f32f315913cf8f79b08')
 
 # makepkg-only needs: the artifact ships compiled, so there is nothing to
 # strip or debug-package (and both would rewrite the checksummed bytes);
