@@ -2,7 +2,7 @@
 
 All notable changes to InvariantFS will be documented in this file.
 
-## [v0.7.0-rc1] - 2026-12-01
+## [Unreleased: v0.7.0-rc1] - 2026-12-01
 
 The release where the checkers stopped being able to lie, and the last silent
 data-loss class in the reclaim path was found and fixed.
@@ -30,7 +30,7 @@ on 0.6.7 gets it too.
   per session. `INVFS_RETIRE_SYNC_REBUILD=1` restores the old behaviour for A/B.
 - **The initramfs runs a pre-mount check**, as the dracut module always has:
   `fsck.invfs -a` (check-only, never repairs), warn-only, verdict kept in
-  `/var/log/invfs-bootcheck.log`. `sbin/fsck.invfs` is now staged into the image;
+  `/var/log/invfs-bootcheck.log`. `tools/sbin/fsck.invfs` is now staged into the image;
   without it the check silently degraded to "no fsck.invfs in this image".
 - **Man pages are checked against the code.** `tools/check-man-coverage.sh`
   derives the long options from each tool's source and every `getenv("INVFS_*")`
