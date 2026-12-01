@@ -316,6 +316,23 @@ FUSE_OPTS="${SURVIVE_TERM}${SURVIVE_TERM:+${ALLOW_OTHER:+,}}${ALLOW_OTHER}"
 # INVFS_NO_ALLOW_OTHER=1 on a systemd guest).
 [ -n "$FUSE_OPTS" ] || FUSE_OPTS="rw"
 
+# Pre-mount check, the way the dracut module has always done it
+# (packaging/dracut/90invfs/invfs-mount.sh:51).  Check-only, warn-only, and the
+# verdict kept in a log that outlives switch_root.  `fsck.invfs -a` never
+# repairs by design -- only an operator's `-y` does -- so a DAMAGED-but-readable
+# volume still mounts, but never silently: this is the fstab passno=1 analogue
+# for a root that the initramfs mounts rather than fstab.
+if command -v fsck.invfs >/dev/null 2>&1; then
+    if fsck.invfs -a "$INVFS_RAW" >/tmp/invfs-fsck.log 2>&1; then
+        tlog "pre-mount check: clean"
+    else
+        _fsck_rc=$?
+        tlog "pre-mount check: rc=$_fsck_rc (4=DAMAGED, 8=operational); mounting anyway -- see /tmp/invfs-fsck.log"
+    fi
+else
+    tlog "pre-mount check: no fsck.invfs in this image"
+fi
+
 if [ -n "$INVFS_DEV1" ]; then
     INVFS_DEV1="$INVFS_DEV1" invf-fuse -o "$FUSE_OPTS" -f "$INVFS_RAW" /mnt/invfs >/tmp/fuse.log 2>&1 &
 else

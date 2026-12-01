@@ -133,6 +133,14 @@ if [ -f "$ROOT/build/core_objs.txt" ]; then
 fi
 
 DYNAMIC_TOOLS=""
+
+# fsck.invfs: the fsck(8) front-end (a shell script, not a binary). The init's
+# pre-mount check calls it by name, exactly as the dracut module does; without
+# it staged the check degrades to "no fsck.invfs in this image" and the boot is
+# silent again -- which is the state that let a DIRTY volume go unnoticed.
+cp "$ROOT/tools/sbin/fsck.invfs" sbin/fsck.invfs
+chmod 755 sbin/fsck.invfs
+
 for b in $INVF_TOOLS; do
     src="$ROOT/bin/$b"
     [ -x "$src" ] || { echo "ERROR: $src missing -- run 'make' first" >&2; exit 1; }
