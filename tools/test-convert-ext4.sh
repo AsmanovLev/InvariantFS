@@ -81,6 +81,19 @@ fuse_up() {  # $1 = image, $2 = mountpoint, $3 = log
     fail "invf-fuse never mounted $mnt"
 }
 
+# The daemon releases the image flock on exit, and fuse_down returns as soon as
+# the MOUNT is gone -- not when the lock is.  Leg B then opened the same image
+# offline and got "image is in use by another process (flock)" -> exit 2 where
+# the suite wanted 1.  Measured on three CI runs.  So: wait for the lock.
+wait_image_free() {  # $1 = image path
+    for _ in $(seq 1 200); do
+        sudo -n flock -n "$1" true 2>/dev/null && return 0
+        sleep 0.1
+    done
+    echo "    (image $1 still locked after 20 s)" >&2
+    return 1
+}
+
 fuse_down() {  # $1 = mountpoint
     sudo -n fusermount3 -u "$1" 2>/dev/null || sudo -n umount "$1" 2>/dev/null || true
     for _ in $(seq 1 100); do
@@ -415,6 +428,7 @@ sudo -n bash -c "printf 'new\n' > '$MNT2/tree/added.txt'"       # extra
 sudo -n python3 -c "import os,sys; os.setxattr('$MNT2/tree/mode600.bin','user.tag',b'tampered')"
 sudo -n bash -c "rm '$MNT2/tree/hl3-c'"                         # nlink 3 -> 2
 fuse_down "$MNT2"
+wait_image_free dst-mut.img || true
 
 MUTLOG=$W/verify-mut.log
 set +e
