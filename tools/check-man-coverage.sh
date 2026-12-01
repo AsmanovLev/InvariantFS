@@ -98,5 +98,43 @@ elif [ "$VERBOSE" = "-v" ]; then
     echo "ok   environment: $(echo "$envs" | wc -w) INVFS_* variables documented"
 fi
 
+# ---------------------------------------------------------------- RU parity --
+# A translation is a derived artifact: it lags, and nothing shows it.  Rule:
+# a page that carries the "translated from" marker must agree with its English
+# source on every flag, every INVFS_* and the number of .TP option blocks.
+# Legacy pages WITHOUT the marker are counted and reported, not failed -- they
+# predate this check, and failing on them would mean either a red build nobody
+# can fix today or silently excluding them (which is how a check rots).
+echo
+for ru in "$MAN"/ru/*.[178]; do
+    [ -f "$ru" ] || continue
+    base=$(basename "$ru")
+    en="$MAN/$base"
+    [ -f "$en" ] || { echo "RU: $base has no English source"; continue; }
+    en_n=$(tr -d '\' < "$en"); ru_n=$(tr -d '\' < "$ru")
+    ef=$(grep -oE -- '--[a-z][a-z0-9-]*' <<<"$en_n" | sort -u)
+    rf=$(grep -oE -- '--[a-z][a-z0-9-]*' <<<"$ru_n" | sort -u)
+    ev=$(grep -oE 'INVFS_[A-Z0-9_]+' <<<"$en_n" | sort -u)
+    rv=$(grep -oE 'INVFS_[A-Z0-9_]+' <<<"$ru_n" | sort -u)
+    etp=$(grep -c '^\.TP' "$en"); rtp=$(grep -c '^\.TP' "$ru")
+    miss_f=$(comm -23 <(echo "$ef") <(echo "$rf") | tr '
+' ' ')
+    miss_v=$(comm -23 <(echo "$ev") <(echo "$rv") | tr '
+' ' ')
+    if grep -q 'translated from' "$ru"; then
+        if [ -n "${miss_f// /}" ] || [ -n "${miss_v// /}" ] || [ "$etp" != "$rtp" ]; then
+            echo "FAIL: ru/$base is marked current but differs: flags[${miss_f}] vars[${miss_v}] .TP $rtp/$etp"
+            FAIL=1
+        elif [ "$VERBOSE" = "-v" ]; then
+            echo "ok   ru/$base: in parity with $base"
+        fi
+    else
+        STALE=$(( ${STALE:-0} + 1 ))
+    fi
+done
+if [ "${STALE:-0}" -gt 0 ]; then
+    echo "note: $STALE ru page(s) carry no 'translated from' marker (legacy, not enforced)"
+fi
+
 [ "$FAIL" = 0 ] && echo "check-man-coverage: ok" || echo "check-man-coverage: FAILED"
 exit "$FAIL"
