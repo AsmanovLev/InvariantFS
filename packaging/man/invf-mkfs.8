@@ -40,17 +40,17 @@ Size in bytes. Wins over the block count: an in\-place adoption must map the
 target 1:1, and only the byte size states that.
 .TP
 .BI \-\-reserve " file"
-Pre\-mark the block extents in IfileR as ALLOCATED instead of writing a
+Pre\-mark the block extents in \fIfile\fR as ALLOCATED instead of writing a
 fresh empty volume. This is the shape an in\-place adoption needs: the blocks
 the old filesystem owns must not be handed out before it is absorbed.
 .TP
 .BI \-\-absorb " dev"
-Adopt the filesystem already on IdevR in place instead of creating an empty
+Adopt the filesystem already on \fIdev\fR in place instead of creating an empty
 volume by default. Refused before anything is written when the source cannot be
 mapped: the guard runs first, then the map, then staging.
 .TP
 .B \-\-absorb\-commit
-Run the COMMIT stage of B\-\-absorbR. The staging pass lives in the tool and
+Run the COMMIT stage of \fB\-\-absorb\fR. The staging pass lives in the tool and
 publishes nothing; only this stage makes the adoption durable.
 .TP
 .B \-\-defer\-commit

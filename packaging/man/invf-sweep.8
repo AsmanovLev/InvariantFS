@@ -157,7 +157,7 @@ classified UNCOMPRESSIBLE.
 .TP
 .BI \-\-color " auto|always|never"
 Colour the human output. The default,
-.RI IautoR ,
+.RI \fIauto\fR ,
 decides from the terminal; the NO_COLOR environment variable is honoured.
 .TP
 .BI \-\-log " file"
@@ -181,8 +181,8 @@ report then counts BLOCKS retired, not logical bytes.
 .BI \-\-reclaim= if\-ready|instant|on\-demand
 When the sweep may reclaim. The default,
 .RI if\-ready ,
-frees only once the block reference map is exact; IinstantR frees during the
-pass, Ion\-demandR defers to an explicit request.
+frees only once the block reference map is exact; \fIinstant\fR frees during the
+pass, \fIon\-demand\fR defers to an explicit request.
 
 .SH EXIT STATUS
 0 on success (including "nothing to do"); non-zero on I/O or volume errors.
