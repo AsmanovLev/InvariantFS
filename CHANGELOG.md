@@ -2,10 +2,58 @@
 
 All notable changes to InvariantFS will be documented in this file.
 
-## [v0.7.0] - 2026-11-27
+## [v0.7.0-rc1] - 2026-12-01
 
 The release where the checkers stopped being able to lie, and the last silent
 data-loss class in the reclaim path was found and fixed.
+
+### Released without entries (v0.6.8 … v0.6.12)
+
+Five tags went out with no section here. Rather than invent history, the range
+is named: `git log v0.6.7..v0.6.12 --oneline`. Everything they carried is
+subsumed by this release; a reader on 0.6.12 wants the list below, and a reader
+on 0.6.7 gets it too.
+
+### Changed
+- **Commits are batched by default.** A flush happens at 1 GiB dirty, 1000 ms,
+  or 500 ms idle (`INVFS_COMMIT_BYTES`, `INVFS_COMMIT_MS`,
+  `INVFS_COMMIT_IDLE_MS`); `INVFS_COMMIT_STRICT=1` restores fsync-per-flush.
+  Measured on the HDD stand: strict gave ~7 fsync per file and ~1 MB/s, which
+  made `emerge-webrsync` unusable; batching gives ~30 MB/s. The cost is stated
+  where an operator looks for it, `docs/SECURITY.md`: a power cut loses at most
+  the last interval, and the volume still reconciles CLEAN.
+- **The retire drain waits for the background warmup instead of rebuilding the
+  block reference map per batch.** The old path walked the whole namespace
+  whenever a retire batch held a recipe-form entry -- the ordinary shape of a
+  file delete -- even with a ready map in hand. Measured on the stand, 100 small
+  files: 54.8 s before, 6.11 s after; rebuilds fell from 15 per 100 files to one
+  per session. `INVFS_RETIRE_SYNC_REBUILD=1` restores the old behaviour for A/B.
+- **The initramfs runs a pre-mount check**, as the dracut module always has:
+  `fsck.invfs -a` (check-only, never repairs), warn-only, verdict kept in
+  `/var/log/invfs-bootcheck.log`. `sbin/fsck.invfs` is now staged into the image;
+  without it the check silently degraded to "no fsck.invfs in this image".
+- **Man pages are checked against the code.** `tools/check-man-coverage.sh`
+  derives the long options from each tool's source and every `getenv("INVFS_*")`
+  from `src/`, and fails when a page does not mention one; the ratchet file
+  `tools/man-coverage-allow.txt` holds the internal knobs with a category each.
+  A ru page carrying a "translated from" marker must also be in parity with its
+  English source.
+
+### Fixed
+- **`zone_count_free()` counted free blocks one bit at a time.** Byte-wise
+  popcount now, eight blocks per iteration: opening a 300 GB volume and importing
+  into it went from 1717 ms to 432 ms, with identical free counts on the 8 GiB
+  image.
+- **A deferred flush could claim durability it never had.** The batching default
+  made reachable a gate that ran before the descriptor check, so a broken fd took
+  the skip and returned 0 -- and `vol_close` then wrote CLEAN. The gate now
+  requires a live descriptor; `blkio_test`'s "barrier on a broken fd fails" pins
+  it.
+- **`groupcommit_test` pins the commit policy it measures.** It asserts exact
+  fsync counts (5, 42, 3..40), which the batching default turned into 0.
+- **`SIGUSR1` both sweeps and dumps the performance counters.** `main` installed
+  its handler after `vol_open` installed the dump handler, so `INVFS_PERF_DUMP=1`
+  promised a dump and delivered a sweep.
 
 ### Fixed
 - **`vol_spt0.c`: the save point's protected-block set was computed from a
