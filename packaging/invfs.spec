@@ -82,6 +82,10 @@ DESTDIR=%{buildroot} PREFIX=%{_prefix} \
 %{_mandir}/man1/invf-*.1*
 %{_mandir}/man8/invf-*.8*
 %{_mandir}/man8/*.invfs.8*
+# The ru/ tree carries its own *.invfs.8 pages (fsck/mkfs/mount), and the
+# invf-* globs above do not match them: rpmbuild refused with 'Installed
+# (but unpackaged) file(s) found' the moment those translations landed.
+%{_mandir}/man*/ru/*.invfs.8*
 %{_mandir}/man*/ru/invf-*.8*
 %{_mandir}/man*/ru/invf-*.1*
 %{_mandir}/man*/ru/invarifs.7*
