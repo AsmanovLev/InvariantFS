@@ -58,6 +58,22 @@ nothing is damaged. Exit code unchanged.
 .TP
 .B \-q
 Quiet: suppress per-item progress.
+.TP
+.B \-\-dry\-run
+Report what would be done and change nothing.
+.TP
+.B \-\-repair
+Same as
+.BR \-f .
+.TP
+.B \-\-cut
+Explicit salvage for torn data segments: rewrite each cuttable file's recipe to
+its good leading span. A file with no good leading span is left EIO, never
+silently emptied. Standalone mode: combines only with
+.BR \-\-dry\-run ", " \-q " and " \-\-list\-damaged ,
+never with
+.BR \-f .
+
 .SH EXIT STATUS
 0 when no issues were found (or all fixed); 1 on tool/open failure;
 2 on usage errors; 3 when the volume is DAMAGED (issues found, or a

@@ -38,6 +38,10 @@ CLEAN superblock. A DIRTY volume with an anomaly-free scan self-heals to
 CLEAN+rw at the next mount (see
 .BR invf-fsck (8)).
 .SH OPTIONS
+.TP
+.B \-\-probe\-uuid
+Print the volume UUID and exit; used by initramfs volume discovery.
+
 In addition to the standard
 .BR fuse (8)
 options, the following InvariantFS-specific options are consumed before the
@@ -163,3 +167,58 @@ after it is unmounted.
 .BR invf-fsck (8),
 .BR invarifs (7),
 .BR fuse (8)
+
+.SH ENVIRONMENT
+
+The commit policy and the reference map are the two settings an operator is
+expected to touch; every other variable in this build is internal or a test
+hook, and tools/man-coverage-allow.txt is the list of those.
+
+.TP
+.B INVFS_COMMIT_BYTES
+Dirty-byte threshold before a flush (default 1 GiB). Lowering it trades throughput for a smaller loss window.
+.TP
+.B INVFS_COMMIT_MS
+Maximum ms between flushes (default 1000).
+.TP
+.B INVFS_COMMIT_IDLE_MS
+Idle ms after which a flush runs even below the thresholds (default 500).
+.TP
+.B INVFS_COMMIT_STRICT
+=1 restores fsync-per-flush. The default batches; a power cut then loses at most the last interval, and the volume still reconciles CLEAN.
+.TP
+.B INVFS_LAZY_RECLAIM
+=0 maintains the block reference map incrementally and builds it once at mount; =1 (default) keeps the mount instant and lets the warmup thread build it in the background.
+.TP
+.B INVFS_RETIRE_SYNC_REBUILD
+=1 makes the retire drain rebuild the whole reference map synchronously, as it did before 0.7.0. Only for A/B measurement: it costs a full namespace walk per batch.
+.TP
+.B INVFS_PBA_WARMUP
+=0 disables the background reference-map warmup.
+.TP
+.B INVFS_PERF_DUMP
+=1 makes the daemon keep running counters and dump them on SIGUSR1 and at exit.
+.TP
+.B INVFS_PERF_DUMP_PATH
+Where those counters go (the daemon's path namespace, not the guest's).
+.TP
+.B INVFS_DEV1
+The second device of a two-device volume; MKFS records a hint, this wins.
+.TP
+.B INVFS_META_FRAC
+mkfs: metadata share, 1/N of the volume (256 on the stand's 2.1 TB volume).
+.TP
+.B INVFS_RO_LOCK
+Refuse to open a volume that is open elsewhere.
+.TP
+.B INVFS_READ_THREADS
+Number of read worker threads in the daemon.
+.TP
+.B INVFS_SWEEP_THREADS
+Number of sweep worker threads.
+.TP
+.B INVFS_PUNCH_HOLE
+=0 disables hole punching when a segment becomes unused, so space comes back only at the sweep.
+.TP
+.B INVFS_RECLAIM_ORPHANS
+=0 leaves orphans for the offline sweep instead of collecting them at a fence or at close.

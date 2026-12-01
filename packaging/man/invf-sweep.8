@@ -154,6 +154,36 @@ Codecpack and tool search paths; see
 .B INVFS_MIN_GAIN_PCT
 Minimum compression benefit (percent, default 0.5) before a file is
 classified UNCOMPRESSIBLE.
+.TP
+.BI \-\-color " auto|always|never"
+Colour the human output. The default,
+.RI IautoR ,
+decides from the terminal; the NO_COLOR environment variable is honoured.
+.TP
+.BI \-\-log " file"
+Append the combined standard output and standard error to
+.IR file .
+.TP
+.BI \-\-dash " file.html"
+Write a live view of the active decomposition to
+.IR file.html ,
+rewritten roughly once a second and openable in a browser: no server and no
+network are involved.
+.TP
+.B \-\-no\-compress
+Benchmark and \*(lqdedup only\*(rq mode: the sweep does not rewrite segments to
+compress them.
+.TP
+.B \-\-recipe\-share
+Whole\-file recipe sharing: inodes with identical content name one recipe. The
+report then counts BLOCKS retired, not logical bytes.
+.TP
+.BI \-\-reclaim= if\-ready|instant|on\-demand
+When the sweep may reclaim. The default,
+.RI if\-ready ,
+frees only once the block reference map is exact; IinstantR frees during the
+pass, Ion\-demandR defers to an explicit request.
+
 .SH EXIT STATUS
 0 on success (including "nothing to do"); non-zero on I/O or volume errors.
 .SH SEE ALSO

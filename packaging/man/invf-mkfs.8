@@ -33,6 +33,34 @@ is the fast device (metadata + RAW zone + tier arena) and
 .I dev1
 is the capacity device (metadata mirror + shadow). Single-device images
 created by the two-argument form stay byte-identical to the historic layout.
+.SH OPTIONS
+.TP
+.BI \-\-size\-bytes " n"
+Size in bytes. Wins over the block count: an in\-place adoption must map the
+target 1:1, and only the byte size states that.
+.TP
+.BI \-\-reserve " file"
+Pre\-mark the block extents in IfileR as ALLOCATED instead of writing a
+fresh empty volume. This is the shape an in\-place adoption needs: the blocks
+the old filesystem owns must not be handed out before it is absorbed.
+.TP
+.BI \-\-absorb " dev"
+Adopt the filesystem already on IdevR in place instead of creating an empty
+volume by default. Refused before anything is written when the source cannot be
+mapped: the guard runs first, then the map, then staging.
+.TP
+.B \-\-absorb\-commit
+Run the COMMIT stage of B\-\-absorbR. The staging pass lives in the tool and
+publishes nothing; only this stage makes the adoption durable.
+.TP
+.B \-\-defer\-commit
+Write metadata through batched commits rather than an fsync per flush. Faster,
+and a power cut then loses at most the last interval; the volume still
+reconciles CLEAN.
+.TP
+.B \-\-yes
+Do not ask before overwriting a device that already holds a signature.
+
 .SH ENVIRONMENT
 .TP
 .B INVFS_META_FRAC

@@ -1,0 +1,40 @@
+.TH INVF-CAT 8 "2026-12" "InvariantFS" "System Administration"
+.SH NAME
+invf-cat \- read one file out of an InvariantFS volume
+.SH SYNOPSIS
+.B invf-cat
+.RB [ \-\-ignore\-missing\-codecs ]
+.RB [ \-\-follow ]
+.IR image " " name
+.RI [ output\-file ]
+.SH DESCRIPTION
+.B invf-cat
+resolves
+.I name
+inside the volume
+.I image
+and writes the file's content to
+.I output\-file
+or to standard output. It works on an UNMOUNTED volume, which makes it the tool
+for inspecting a volume whose root did not come up:
+.BR invf-ls (1)
+lists, and
+.B invf-cat
+reads back a single name.
+.PP
+It is also the initramfs's own escape hatch: the rescue shell in the boot image
+tells the operator to run it before anything is mounted.
+.SH OPTIONS
+.TP
+.B \-\-ignore\-missing\-codecs
+Report a file whose codec pack is absent as unverifiable instead of failing.
+.TP
+.B \-\-follow
+Follow a container child reference instead of returning the container itself.
+.SH EXIT STATUS
+0 when the content was written; 1 when the name does not resolve or its recipes
+do not decode; 2 on usage errors.
+.SH SEE ALSO
+.BR invf-ls (1),
+.BR invf-verify (8),
+.BR invf-fsck (8)

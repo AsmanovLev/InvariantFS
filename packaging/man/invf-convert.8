@@ -39,6 +39,10 @@ nanoseconds), BLAKE3 of the logical content, symlink targets, nlink, device
 numbers, the hardlink partition and every extended attribute.
 .SH OPTIONS
 .TP
+.B \-\-dense
+Pack every extent, even when the gain is below the threshold.
+
+.TP
 .B \-\-pack\-dir=\fIDIR\fR
 The ext4fs codecpack directory whose
 .I bin/ext4fs

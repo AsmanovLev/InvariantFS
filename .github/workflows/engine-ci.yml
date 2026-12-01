@@ -226,6 +226,8 @@ jobs:
         run: bash tools/check-repo-hygiene.sh
       - name: literal-length audit (its own red control must fire)
         run: python3 tools/check-literal-lengths.py src
+      - name: man pages document what the code accepts
+        run: bash tools/check-man-coverage.sh
       - name: man page syntax (EN+RU)
         run: |
           command -v groff >/dev/null || sudo apt-get install -y -qq groff
