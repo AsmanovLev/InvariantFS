@@ -133,7 +133,7 @@ jobs:
           dnf install -y rpm-build gzip gcc make pkgconf-pkg-config \
             fuse3-devel zlib-devel libzstd systemd-rpm-macros
           sh packaging/stamp-version.sh "$TAG"
-          VER="${TAG#v}"
+          VER=$(rpmspec -q --srpm --qf '%{version}' packaging/invfs.spec)
           mkdir -p rpmbuild/SOURCES
           tar --exclude=.git --exclude=./rpmbuild \
             -czf "rpmbuild/SOURCES/invfs-$VER.tar.gz" \

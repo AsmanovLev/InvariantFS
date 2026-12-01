@@ -23,6 +23,7 @@
 # writes it back automatically after publish):
 pkgname=invfs
 pkgver=0.6.12
+_releasever=0.6.12
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
 arch=('x86_64' 'aarch64')
@@ -32,7 +33,7 @@ license=('GPL2')
 depends=('fuse3' 'zstd' 'zlib')
 
 # makepkg resolves sources relative to the directory holding the PKGBUILD.
-source=("invfs-v$pkgver-$arch.tar.zst")
+source=("invfs-v$_releasever-$arch.tar.zst")
 # One entry per source file. `make release-sums` prints '<hash>  <file>';
 # paste ONLY the hash -- a filename in this array fails the build with
 # '<name> is not a valid integrity check' (caught by the ISO install test,
@@ -50,7 +51,7 @@ options=('!strip' '!debug')
 # The one place the FHS layout is defined. WITH_MKINITCPIO=1 because this
 # IS Arch; dracut is Gentoo/Fedora and stays off here.
 package() {
-    cd "$srcdir/invfs-v$pkgver-$arch"
+    cd "$srcdir/invfs-v$_releasever-$arch"
     # Arch is merged-usr without /usr/sbin in packages (filesystem owns
     # the path): sbin front-ends land in /usr/bin, reachable as /sbin/*.
     DESTDIR="$pkgdir" PREFIX=/usr SBINDIR=/usr/bin \

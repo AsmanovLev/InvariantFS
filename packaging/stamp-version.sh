@@ -22,14 +22,17 @@ if [ -f src/core/invarifs.h ]; then
     sed -i "s/#define INVFS_VERSION_STRING .*/#define INVFS_VERSION_STRING \"v$VER\"/" src/core/invarifs.h
 fi
 
-# 2. PKGBUILD
+# 2. PKGBUILD: keep the tag's spelling for the published source archive.
 if [ -f packaging/PKGBUILD ]; then
-    sed -i "s/^pkgver=.*/pkgver=$VER/" packaging/PKGBUILD
+    ARCHVER=$(printf '%s' "$VER" | tr -d '-')
+    sed -i -e "s/^pkgver=.*/pkgver=$ARCHVER/" \
+        -e "s/^_releasever=.*/_releasever=$VER/" packaging/PKGBUILD
 fi
 
-# 3. invfs.spec
+# 3. invfs.spec: RPM's tilde sorts the prerelease before the final version.
 if [ -f packaging/invfs.spec ]; then
-    sed -i "s/^Version:.*/Version:        $VER/" packaging/invfs.spec
+    RPMVER=$(printf '%s' "$VER" | tr '-' '~')
+    sed -i "s/^Version:.*/Version:        $RPMVER/" packaging/invfs.spec
 fi
 
 # 4. void/template
