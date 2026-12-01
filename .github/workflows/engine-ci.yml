@@ -671,7 +671,11 @@ jobs:
     needs: [scope]
     if: needs.scope.outputs.full == 'true' || needs.scope.outputs.rpm == 'true'
     runs-on: ubuntu-24.04
-    container: fedora:latest
+    # Pinned, not rolling: `fedora:latest` has been caught mid-transition
+    # (its zstd expects libzstd 1.5.7 while the image ships 1.6.0), and a
+    # packaging gate must not depend on which day the runner pulled the tag.
+    # Verified locally 2026-12-01: 41, 42 and 43 all run 'zstd --version'.
+    container: fedora:42
     timeout-minutes: 40
     steps:
       # fetch-depth 0 so TAGS are present (same VERSION reason as above).
@@ -700,7 +704,15 @@ jobs:
           # the binary actually runs and say so by name if it does not -- a
           # packaging gate may fail, but it must not fail with a message about
           # somebody else's library.
-          dnf -y upgrade zstd libzstd || true
+          # Upgrade ONLY when it is already broken.  Doing it unconditionally
+          # is what broke this job: the image ships a working zstd v1.5.7, the
+          # partial upgrade left the CLI and libzstd disagreeing, and the gate
+          # then failed with a message about somebody else's library.  Measured
+          # 2026-12-01: fedora 41/42/43/latest all run 'zstd --version' fine
+          # untouched.
+          if ! zstd --version >/dev/null 2>&1; then
+            dnf -y install zstd libzstd || dnf -y upgrade zstd libzstd || true
+          fi
           if ! zstd --version >/dev/null 2>&1; then
             echo "::error::this image's zstd(1) refuses to run:"
             zstd --version 2>&1 | sed 's/^/    /'
