@@ -422,6 +422,13 @@ sudo -n "$CONVERT" verify src.ext4 dst-mut.img >"$MUTLOG" 2>&1
 mut_rc=$?
 set -e
 grep "^DIFF" "$MUTLOG" | sed 's/^/    /' || true
+# The diagnostic was invisible: mut_rc was the only thing printed, so a run that
+# exited 2 (an error, not a verdict) looked identical to "the harness is wrong".
+# Dump the tail and the head of the log, where the reason lives.
+if [ "$mut_rc" != 1 ]; then
+    echo "    --- verify-mut.log (tail) ---"
+    tail -20 "$MUTLOG" | sed 's/^/    /'
+fi
 [ "$mut_rc" = 1 ] || fail "verify of the mutated volume exited $mut_rc, want 1"
 grep -q "^RESULT: DIFFERENT" "$MUTLOG" || fail "verify did not report DIFFERENT"
 for kind in content mode mtime missing extra xattr nlink; do
