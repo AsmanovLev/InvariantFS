@@ -606,24 +606,6 @@ static int sweep_dispatch(invfs_volume *v, uint64_t inode_id,
     if (heat_any_whot(v) && heat_file_maxw(v, inode_id) >= INVFS_WHEAT_HOT)
         return SWEEP_DECLINED;
 
-    /* FLAC -> APE(PCM) + frame recipe (bit-exact) */
-    if (full_len >= 4 && memcmp(full, "fLaC", 4) == 0) {
-        snprintf(rname, sizeof rname, "%s!recipe", name);
-        if (vol_find(v, rname) != 0) return 0;
-        uint64_t nino = vol_create_flac_file(v, name, full, full_len);
-        if (!nino) {
-            vol_stamp_class(v, inode_id, INVFS_CLASS_GENERIC_GUARD,
-                            INVFS_ALGO_FLACR, tz_codec_gen(INVFS_ALGO_FLACR));
-            return 0;
-        }
-        /* WP202: the lane SUPERSEDED the row in place, so the old recipe's
-         * data segments are the lane's to release. */
-        vol_release_superseded_blob(v, inode_id, old_addr);
-        vol_stamp_class(v, nino, INVFS_CLASS_CONTAINER,
-                        INVFS_ALGO_FLACR, tz_codec_gen(INVFS_ALGO_FLACR));
-        return 2;   /* FLAC */
-    }
-
     /* TAR -> members + IVFT recipe (bit-exact) */
     if (full_len >= 512 && full[0] != 0 && full[0] != 1 &&
         memcmp(full + 257, "ustar", 5) == 0) {

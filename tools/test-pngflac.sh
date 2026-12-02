@@ -1,7 +1,6 @@
 #!/bin/bash
-# test-pngflac.sh — WP12c: the PNG (PNGR) and FLAC (FLACR) sweep transcodes
-# on POSIX. Both stay BUILTIN lanes (no codecpack): vol_png.c /
-# vol_cpack.c bodies running on the WP11 tool layer (cjxl/djxl/ffmpeg via
+# test-pngflac.sh — PNG sweep and legacy FLAC recipe reconstruction
+# on POSIX. The PNG lane runs on the WP11 tool layer (cjxl/djxl/ffmpeg via
 # $INVFS_TOOLS -> /usr/lib/invfs/tools -> PATH, RLIMIT_AS-capped children,
 # /dev/shm scratch dirs), the in-tree pngx/flacx recipe engines, and the
 # zlib/miniz deflate replicas.
@@ -43,17 +42,9 @@
 #                nowhere -> GENERIC_MEMLIMIT{PNGR,1}, small.png (raw ~12
 #                KB) transcodes (control); re-sweep without the limit
 #                upgrades big.png to CONTAINER{PNGR,1} (swept=1).
-#   5. FLAC:     the in-tree half is proven directly (flacx CLI
-#                extract->rebuild round-trip is bit-exact on every
-#                fixture, covers included). The sweep lane itself needs an
-#                APE encoder: flacx only does recipe extract/rebuild, the
-#                PCM blob is Monkey's Audio (`mac`), which is not in-tree
-#                and not installed here -> the ported body refuses cleanly:
-#                GENERIC_GUARD{FLACR=7,1}, the original stays RAW and
-#                bit-exact, nothing half-committed (no !recipe sibling),
-#                and a re-sweep does not refire. On a host WITH `mac` the
-#                same leg expects the full transcode: CONTAINER{FLACR,1} +
-#                !recipe sibling + bit-exact.
+#   5. FLAC:     flacx extract/rebuild is bit-exact, including covers.
+#                Sweeping newly imported FLACs preserves their bytes and
+#                does not create the legacy FLACR representation.
 #
 # Run from the repo root after `make`:  bash tools/run-e2e.sh tools/test-pngflac.sh
 # Uses /dev/shm (tmpfs) like the other soak scripts. NOTE: blkio treats
@@ -86,8 +77,6 @@ command -v ffmpeg  >/dev/null || { echo "FAIL: ffmpeg not installed"; exit 1; }
 command -v python3 >/dev/null || { echo "FAIL: python3 not installed"; exit 1; }
 python3 -c "import PIL, numpy" || { echo "FAIL: python3 PIL/numpy missing"; exit 1; }
 command -v cc >/dev/null || { echo "FAIL: cc not installed"; exit 1; }
-if command -v mac >/dev/null; then HAVE_MAC=1; else HAVE_MAC=0; fi
-echo "mac (Monkey's Audio) present: $HAVE_MAC"
 
 # class-stamp reader (same shape as test-jxl.sh's classof helper)
 cat > "$WORK/classof.c" <<'C'
@@ -486,13 +475,19 @@ for f in $REF_STRICT; do
     [ "$C" = "cls=6 algo=10 gen=1" ] || { echo "FAIL: $f: want GENERIC_GUARD{PNGR,1}"; exit 1; }
 done
 for f in $REF_INFO; do
-    # environment-dependent disposition (palette re-palettization /
-    # Pillow's deflate strategy vary by toolchain): GUARD here, the
-    # bit-exact check below is the invariant that must hold everywhere
+    # PNG admission varies by toolchain. Sub-block payloads can enter a
+    # shared Zstd batch before PNG admission. Every file must read back
+    # byte-for-byte in the check below.
     C=$("$WORK/classof" "$IMGR" "$f")
     echo "  $f: $C (informational)"
     case "$C" in
         "cls=6 algo=10 gen=1"|"cls=3 algo=10 gen=1") ;;
+        "cls=8 algo=1 gen=1")
+            if [ "$(wc -c < "$WORK/orig/$f")" -ge 4096 ]; then
+                echo "FAIL: $f: sub-block Zstd batch stamp on a file of at least 4096 bytes"
+                exit 1
+            fi
+            ;;
         *) echo "FAIL: $f: unexpected stamp $C"; exit 1 ;;
     esac
 done
@@ -554,10 +549,9 @@ $B/invf-sweep "$IMGM" > "$WORK/sweep4c.log" 2>&1 || { cat "$WORK/sweep4c.log"; e
 [ "$(swept_of "$WORK/sweep4c.log")" = "0" ] || { echo "FAIL: third sweep not idle"; exit 1; }
 $B/invf-verify "$IMGM" --deep | tail -1
 
-echo "== leg 5: FLAC — in-tree flacx round-trip + gated sweep lane =="
-# 5a: the in-process half of the FLACR lane is fully testable: flacx
-# extract -> (ffmpeg WAV decode, the same step invfs_ape_compress runs
-# first) -> flacx rebuild must reproduce the original FLAC byte-for-byte.
+echo "== leg 5: FLAC — legacy recipe round-trip and new writes =="
+# Extract the frame recipe, decode the PCM with ffmpeg, then rebuild the
+# original FLAC from the PCM and the recipe.
 flacx_rt() {   # $1=flac basename, $2=pcm codec
     local f=$1 codec=$2
     ffmpeg -loglevel error -y -i "$WORK/orig/$f.flac" -map 0:a -c:a $codec \
@@ -574,34 +568,23 @@ flacx_rt tone24 pcm_s24le && echo "  tone24.flac: flacx round-trip bit-exact" ||
 flacx_rt cov    pcm_s16le && echo "  cov.flac (PICTURE covers): flacx round-trip bit-exact" || { echo "  FAIL: cov flacx round-trip"; ok=0; }
 [ "$ok" = 1 ] || exit 1
 
-# 5b: the sweep lane. The PCM blob is Monkey's Audio (mac); flacx itself
-# only extracts/rebuilds recipes and there is no APE encoder in-tree.
+# New FLACs must not produce the retired FLACR representation.
 $B/invf-mkfs "$IMGF" 0.1 >/dev/null
 for f in tone16.flac tone24.flac cov.flac; do
     $B/invf-cp "$IMGF" "$WORK/orig/$f" "$f" >/dev/null
 done
 $B/invf-sweep "$IMGF" > "$WORK/sweep5.log" 2>&1 || { cat "$WORK/sweep5.log"; exit 1; }
-echo "sweep: $(grep 'sweep done' "$WORK/sweep5.log")"
-if [ "$HAVE_MAC" = "1" ]; then
-    # full lane: APE(PCM) blob + IVFR recipe + covers, decode-back guarded
-    for f in tone16.flac tone24.flac cov.flac; do
-        C=$("$WORK/classof" "$IMGF" "$f")
-        echo "  $f: $C"
-        [ "$C" = "cls=3 algo=7 gen=1" ] || { echo "FAIL: $f: want CONTAINER{FLACR,1}"; exit 1; }
-        $B/invf-ls "$IMGF" | grep -q "$f!recipe" || { echo "FAIL: $f!recipe missing"; exit 1; }
-    done
-else
-    # gated: mac absent -> clean refusal; the original stays RAW, nothing
-    # half-committed, no refire on re-sweep
-    for f in tone16.flac tone24.flac cov.flac; do
-        C=$("$WORK/classof" "$IMGF" "$f")
-        echo "  $f: $C"
-        [ "$C" = "cls=6 algo=7 gen=1" ] || { echo "FAIL: $f: want GENERIC_GUARD{FLACR,1}"; exit 1; }
-        if $B/invf-ls "$IMGF" | grep -q "$f!recipe"; then
-            echo "FAIL: $f!recipe exists despite the refused transcode"; exit 1
-        fi
-    done
-fi
+$B/invf-ls "$IMGF" > "$WORK/list5.txt"
+for f in tone16.flac tone24.flac cov.flac; do
+    C=$("$WORK/classof" "$IMGF" "$f")
+    case "$C" in
+        *" algo=7 "*) echo "FAIL: $f used retired FLACR: $C"; exit 1 ;;
+    esac
+    if grep -Fq "$f!recipe" "$WORK/list5.txt"; then
+        echo "FAIL: $f has a legacy FLACR recipe"
+        exit 1
+    fi
+done
 bit_exact_all "$IMGF" tone16.flac tone24.flac cov.flac || exit 1
 echo "all 3 FLACs bit-exact"
 $B/invf-verify "$IMGF" --deep | tail -1

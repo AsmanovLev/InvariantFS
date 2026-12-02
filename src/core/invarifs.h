@@ -91,7 +91,7 @@
 #define INVFS_ALGO_JXL   4
 #define INVFS_ALGO_LZ4   5
 #define INVFS_ALGO_WV    6  /* WavPack */
-#define INVFS_ALGO_FLACR 7  /* FLAC: APE(PCM) blob + sibling "name!recipe" */
+#define INVFS_ALGO_FLACR 7  /* Legacy FLAC readback: APE(PCM) + "name!recipe" */
 #define INVFS_ALGO_TARR  8  /* TAR: recipe blob + sibling "name!recipe" + "name!partN" */
 #define INVFS_ALGO_GZR   9  /* GZIP: deflate-replica recipe + "name!partN" (bit-exact) */
 #define INVFS_ALGO_PNGR 10  /* PNG: JXL-lossless blob + "name!jxl" + IVPN recipe */

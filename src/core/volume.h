@@ -1122,14 +1122,12 @@ int invfs_jxl_decompress(const uint8_t *jxl, size_t jxl_len,
 uint64_t vol_create_jxl_file(invfs_volume *v, const char *name,
                              const uint8_t *jxl, size_t jxl_len,
                              uint64_t orig_size);
-int invfs_ape_compress(const uint8_t *flac, size_t flac_len,
-                       uint8_t **ape_out, size_t *ape_len);
 int invfs_ape_decompress(const uint8_t *ape, size_t ape_len,
                          uint8_t **flac_out, size_t *flac_len);
 int invfs_ape_to_wav(const uint8_t *ape, size_t ape_len,
                      uint8_t **wav_out, size_t *wav_len);
-uint64_t vol_create_flac_file(invfs_volume *v, const char *name,
-                              const uint8_t *flac, size_t flac_len);
+/* Whether a component occupies the legacy decomposition namespace. */
+int vol_name_uses_internal_suffix(const char *name);
 uint64_t vol_create_tar_file(invfs_volume *v, const char *name,
                              const uint8_t *tar, size_t tar_len);
 uint64_t vol_create_png_file(invfs_volume *v, const char *name,
