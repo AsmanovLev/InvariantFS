@@ -23,7 +23,7 @@ pkgname=invfs
 # test (INVFS_TEMPLATE_VERSION); real xbps-src builds use the default.
 # The release.yml repin job re-pins version + checksum below after
 # publish; hands stay off unless it fails.
-_releasever=${INVFS_TEMPLATE_VERSION:-0.7.0-rc2}
+_releasever=${INVFS_TEMPLATE_VERSION:-0.7.0-rc3}
 version=${_releasever//-/}
 revision=1
 _artifact="invfs-v${_releasever}-x86_64"
@@ -53,7 +53,7 @@ distfiles="
 # $checksum, not the legacy $sha256sums). CI re-pins this to the
 # HEAD-built artifact; the SHA256SUMS provenance chain (dist/SHA256SUMS ->
 # .sig -> author pubkey) is verified by packaging/bootstrap.sh, not fetched.
-checksum="ec19e282142c6719cf89511c00f9f49d2d05da1be32a3f32f315913cf8f79b08"
+checksum="c146b6cda2f8a4142ca4b00661a0205dab9a1e25f614d520b394a84d4a0e462e"
 
 do_install() {
 	vmkdir "$PKGDESTDIR"
