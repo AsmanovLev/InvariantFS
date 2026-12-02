@@ -2358,9 +2358,17 @@ static int orph_set_ready(invfs_volume *v)
     return v->orph.inlist ? 0 : -1;
 }
 
+static int orph_in_dev1_reserve(const invfs_volume *v, uint64_t pba)
+{
+    /* The mirror and the gap before shadow are marked allocated by mkfs.
+     * Mirror pages have canonical addresses on dev0. */
+    return v->ndev == 2 && pba >= v->st.dev0_blocks &&
+           pba < v->sb.shadow_zone_start;
+}
+
 static int orph_cand_add(invfs_volume *v, uint64_t pba)
 {
-    if (pba == 0 || pba >= v->sb.total_blocks)
+    if (pba == 0 || pba >= v->sb.total_blocks || orph_in_dev1_reserve(v, pba))
         return 0;
     if (bit_get(v->orph.inlist, pba))
         return 0;
@@ -2406,8 +2414,12 @@ static void orph_seed_scan(invfs_volume *v, uint64_t budget, uint8_t *page)
         return;
     b = v->orph.seed_cursor ? v->orph.seed_cursor : 1;
     while (b < total && reads < budget) {
+        if (orph_in_dev1_reserve(v, b)) {
+            b = v->sb.shadow_zone_start;
+            continue;
+        }
         if (v->bitmap[b >> 3] == 0) {
-            b += 8;         /* eight free blocks for one byte test */
+            b += 8 - (b & 7u);   /* advance to the next bitmap byte */
             continue;
         }
         if (mbuf_read(v, b, page) != 0) {
@@ -2686,7 +2698,7 @@ int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
          * without abandoning anything reclaimable. */
         free(cand);
         free(cgen);
-        v->orph.settled = 0;
+        v->orph.settled = v->orph.seed_done;
         return 0;
     }
 

@@ -500,15 +500,41 @@ static int cmd_verify(const char *img, int nfiles)
     return 0;
 }
 
-static int cmd_collect(const char *img)
+static int cmd_collect(const char *img, int two_device_check)
 {
     invfs_volume *v;
     int err, rc;
     uint64_t freed = 0;
+    uint64_t reserved = 0, max_seed_reads = 0, shadow_orphan = 0;
 
     v = vol_open(img, &err);
     if (!v)
         return fail("vol_open(%s) err=%d", img, err);
+    if (two_device_check) {
+        uint8_t page[INVFS_BLOCK_SIZE];
+        if (v->ndev != 2 || v->sb.shadow_zone_start <= v->st.dev0_blocks) {
+            vol_close(v);
+            return fail("expected a two-device volume with a dev1 reserve");
+        }
+        reserved = v->sb.shadow_zone_start - v->st.dev0_blocks;
+        shadow_orphan = alloc_blocks(v, v->sb.shadow_zone_start,
+                                     v->sb.shadow_zone_blocks, 1, 0, INVFS_ALLOC_META);
+        mbuf_page_init(page, INVFS_PAGE_LEVEL_LEAF, 1);
+        if (!shadow_orphan || mbuf_write(v, shadow_orphan, page) != 0) {
+            vol_close(v);
+            return fail("could not stage an orphan base page in shadow");
+        }
+        /* Seed probes every block in a nonempty bitmap byte. Count that
+         * envelope outside the reserve, including partially used bytes. */
+        for (uint64_t pba = 1; pba < v->sb.total_blocks; pba++) {
+            if (pba >= v->st.dev0_blocks && pba < v->sb.shadow_zone_start) {
+                pba = v->sb.shadow_zone_start - 1;
+                continue;
+            }
+            if (v->bitmap[pba >> 3] != 0)
+                max_seed_reads++;
+        }
+    }
     /* WP126: the DRAIN, not the single bounded pass. This subcommand is
      * the offline sweep's question -- "collect everything collectable" --
      * and it is asked in a FRESH process, so the orphans it is after were
@@ -521,6 +547,32 @@ static int cmd_collect(const char *img)
     if (rc < 0) {
         vol_close(v);
         return fail("vol_reclaim_orphans_full failed");
+    }
+    if (reserved) {
+        struct invfs_orphan_stats stats;
+        if (vol_reclaim_orphan_stats(v, &stats) != 0) {
+            vol_close(v);
+            return fail("could not read two-device orphan stats");
+        }
+        if (!stats.settled || stats.seed_reads > max_seed_reads) {
+            vol_close(v);
+            return fail("two-device seed: settled=%d, read=%llu, max=%llu",
+                        stats.settled, (unsigned long long)stats.seed_reads,
+                        (unsigned long long)max_seed_reads);
+        }
+        for (uint64_t pba = v->st.dev0_blocks; pba < v->sb.shadow_zone_start; pba++) {
+            if (!bit_get(v->bitmap, pba)) {
+                vol_close(v);
+                return fail("collector freed a reserved dev1 block");
+            }
+        }
+        if (bit_get(v->bitmap, shadow_orphan)) {
+            vol_close(v);
+            return fail("collector did not reclaim the staged shadow page");
+        }
+        printf("RESERVED=%llu SEED_READS=%llu MAX_SEED_READS=%llu\n",
+               (unsigned long long)reserved, (unsigned long long)stats.seed_reads,
+               (unsigned long long)max_seed_reads);
     }
     printf("COLLECTED=%llu\n", (unsigned long long)freed);
     vol_close(v);
@@ -965,7 +1017,7 @@ static int cmd_cost(const char *img, int nfiles, int ngen, int nfold)
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <build|verify|collect|gate-off|slots|"
+        fprintf(stderr, "usage: %s <build|verify|collect|collect-two-device|gate-off|slots|"
                         "damage-newest|naive-collect|pinned-collect|walk|cost> "
                         "<img> [args]\n", argv[0]);
         return 2;
@@ -977,7 +1029,9 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "verify") && argc == 4)
         return cmd_verify(argv[2], atoi(argv[3]));
     if (!strcmp(argv[1], "collect") && argc == 3)
-        return cmd_collect(argv[2]);
+        return cmd_collect(argv[2], 0);
+    if (!strcmp(argv[1], "collect-two-device") && argc == 3)
+        return cmd_collect(argv[2], 1);
     if (!strcmp(argv[1], "cost") && argc == 6)
         return cmd_cost(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
     if (!strcmp(argv[1], "gate-off") && argc == 3)

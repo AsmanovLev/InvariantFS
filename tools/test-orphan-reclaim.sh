@@ -480,4 +480,16 @@ echo "$FSCK" | grep -q "^OK$" || { echo "$FSCK"; fail "leg 9: fsck not OK after 
 echo "  8/8 files byte-identical after the collect, volume clean"
 rm -f "sw.out".[0-9]
 
+echo "== leg 10: two-device reclaim skips the dev1 reserve =="
+(
+    export INVFS_DEV1=mirror.img
+    "$B/invf-mkfs" primary.img 1 mirror.img 1 || fail "two-device mkfs failed"
+    "$T" build primary.img "$NFILES" "$NGENS" || fail "two-device build failed"
+    OUT=$(INVFS_RECLAIM_ORPHANS=1 "$T" collect-two-device primary.img) || fail "two-device collect failed"
+    echo "$OUT"
+    [ "$(field "$(echo "$OUT" | grep '^COLLECTED=')" COLLECTED)" -gt 0 ] ||
+        fail "two-device collector freed no orphan pages"
+    "$T" verify primary.img "$NFILES" || fail "two-device readback failed"
+) || exit 1
+
 echo "ALL  ORPHAN RECLAIM LEGS PASS"
