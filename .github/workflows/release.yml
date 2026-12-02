@@ -183,7 +183,9 @@ jobs:
       - name: stage recipes + notes
         run: |
           cp packaging/bootstrap.sh assets/
-          cp "packaging/gentoo/invfs-${TAG#v}.ebuild" assets/
+          GENTOO_VER=${TAG#v}
+          GENTOO_VER=${GENTOO_VER/-rc/_rc}
+          cp "packaging/gentoo/invfs-$GENTOO_VER.ebuild" assets/
           cp packaging/void/template "assets/void-template-${TAG#v}" 2>/dev/null || true
           cp packaging/PKGBUILD "assets/PKGBUILD-${TAG#v}" 2>/dev/null || true
           { echo "InvariantFS $TAG — see CHANGELOG.md for the full list."; echo;
@@ -252,16 +254,16 @@ jobs:
           SHA=$(sha256sum "$F" | cut -d' ' -f1)
           B2=$(b2sum -l 256 "$F" | cut -d' ' -f1)
           SZ=$(wc -c < "$F" | tr -d ' ')
-          EB="packaging/gentoo/invfs-$VER.ebuild"
+          GENTOO_VER=${VER/-rc/_rc}
+          EB="packaging/gentoo/invfs-$GENTOO_VER.ebuild"
           sed -i "s/^sha256sums=(.*)/sha256sums=('$SHA')/" packaging/PKGBUILD
           sed -i "s/^BLAKE2B=.*/BLAKE2B=\"$B2\"/; s/^SIZE=.*/SIZE=\"$SZ\"/" "$EB"
           sed -i "s/^checksum=.*/checksum=\"$SHA\"/" packaging/void/template
-          git add src/core/invarifs.h packaging/PKGBUILD "$EB" packaging/void/template packaging/invfs.spec packaging/debian/changelog
+          sed -i "s|^sha256sums=.*|sha256sums=\"$SHA  ${F##*/}\"|" packaging/alpine/APKBUILD
+          git add src/core/invarifs.h packaging/PKGBUILD "$EB" packaging/void/template packaging/alpine/APKBUILD packaging/invfs.spec packaging/debian/changelog
           git diff --cached --quiet && { echo "repin: already current"; exit 0; }
           git checkout -- .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "packaging: re-pin $VER hashes and metadata from published artifacts (automated)"
           git push origin HEAD:main
-          git tag -f -a "$TAG" -m "Release $TAG (re-pinned)"
-          git push -f origin "$TAG"

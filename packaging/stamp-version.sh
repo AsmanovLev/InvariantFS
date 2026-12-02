@@ -37,14 +37,18 @@ fi
 
 # 4. void/template
 if [ -f packaging/void/template ]; then
-    sed -i "s/^version=.*/version=\${INVFS_TEMPLATE_VERSION:-$VER}/" packaging/void/template
+    sed -i "s/^_releasever=.*/_releasever=\${INVFS_TEMPLATE_VERSION:-$VER}/" packaging/void/template
+fi
+if [ -f packaging/alpine/APKBUILD ]; then
+    sed -i "s/^_releasever=.*/_releasever=\${INVFS_APK_VERSION:-$VER}/" packaging/alpine/APKBUILD
 fi
 
 # 5. gentoo ebuild
 if [ -d packaging/gentoo ]; then
-    target="packaging/gentoo/invfs-$VER.ebuild"
+    GENTOO_VER=$(printf '%s' "$VER" | sed 's/-rc/_rc/')
+    target="packaging/gentoo/invfs-$GENTOO_VER.ebuild"
     if [ ! -f "$target" ]; then
-        latest_ebuild=$(ls -t packaging/gentoo/invfs-*.ebuild 2>/dev/null | head -1 || true)
+        latest_ebuild=$(printf '%s\n' packaging/gentoo/invfs-*.ebuild | sort -V | tail -1)
         if [ -n "$latest_ebuild" ] && [ -f "$latest_ebuild" ]; then
             cp "$latest_ebuild" "$target"
         fi

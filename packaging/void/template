@@ -23,9 +23,10 @@ pkgname=invfs
 # test (INVFS_TEMPLATE_VERSION); real xbps-src builds use the default.
 # The release.yml repin job re-pins version + checksum below after
 # publish; hands stay off unless it fails.
-version=${INVFS_TEMPLATE_VERSION:-0.7.0-rc2}
+_releasever=${INVFS_TEMPLATE_VERSION:-0.7.0-rc2}
+version=${_releasever//-/}
 revision=1
-_artifact="invfs-v${version}-x86_64"
+_artifact="invfs-v${_releasever}-x86_64"
 # No build_style: the artifact is prebuilt, so there is nothing to
 # configure or compile (upstream requires do_install() for exactly this
 # shape; there is no 'generic' build style, and naming one fails the
@@ -46,7 +47,7 @@ homepage="https://github.com/AsmanovLev/InvariantFS"
 replaces=""
 
 distfiles="
-	https://github.com/AsmanovLev/InvariantFS/releases/download/v${version}/${_artifact}.tar.zst
+	https://github.com/AsmanovLev/InvariantFS/releases/download/v${_releasever}/${_artifact}.tar.zst
 "
 # Bare positional hash for the one distfile above (modern xbps-src reads
 # $checksum, not the legacy $sha256sums). CI re-pins this to the

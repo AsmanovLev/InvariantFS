@@ -24,7 +24,8 @@ EAPI=8
 #     pinned BLAKE2B -> dist/SHA256SUMS -> SHA256SUMS.sig -> author pubkey
 # the same chain packaging/bootstrap.sh --check-only --pubkey checks.
 
-MY_PN="invfs-v${PV}-x86_64"
+MY_RELEASE="${PV/_rc/-rc}"
+MY_PN="invfs-v${MY_RELEASE}-x86_64"
 # The tarball unpacks to WORKDIR/${MY_PN}, not WORKDIR/${P}.
 S="${WORKDIR}"
 
@@ -37,8 +38,8 @@ SIZE="2066523"
 DESCRIPTION="Semantic content-addressed filesystem with a bit-exactness invariant"
 HOMEPAGE="https://github.com/AsmanovLev/InvariantFS"
 SRC_URI="
-	https://github.com/AsmanovLev/InvariantFS/releases/download/v${PV}/${MY_PN}.tar.zst
-	https://github.com/AsmanovLev/InvariantFS/releases/download/v${PV}/SHA256SUMS
+	https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/${MY_PN}.tar.zst
+	https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/SHA256SUMS
 "
 
 LICENSE="GPL-2"

@@ -80,10 +80,11 @@ fi
 # Newest first: a stale dist/ (old tarballs beside the just-built one)
 # must never shadow the artifact under test; alphabetical head -1 picks
 # the OLDEST version instead (seen live: v0.6.0 tested from a v0.6.2 tree).
-VER=$(cut -d- -f2 < <(ls -t dist/invfs-*-x86_64.tar.zst 2>/dev/null | head -1 | xargs -r basename) 2>/dev/null)
 ART=$(ls -t dist/invfs-*-x86_64.tar.zst | head -1)
 SUM=dist/SHA256SUMS
 ARTBASE=$(basename "$ART")
+VER=${ARTBASE#invfs-}
+VER=${VER%-x86_64.tar.zst}
 note "artifact: $ARTBASE"
 note "expected: $(cut -d' ' -f1 "$SUM")"
 
@@ -235,7 +236,8 @@ stage_gentoo() {
     tar --zstd -xf "$ART" -C "$d"
     WORKDIR="$d"                 # portage's $WORKDIR; the ebuild derives $S
     ED="$d/image"                  # portage's $ED (the staging root)
-    PV=$(echo "$VFILE" | sed 's/^v//')
+    PV=${VFILE#v}
+    PV=${PV/-rc/_rc}
     # the ONLY things stubbed: portage's unit-file helper, and its shell setup
     systemd_dounit() { :; }        # portage: installs unit files into $ED
     ( set -e
@@ -627,7 +629,7 @@ sig_case() {
     # DESTDIR so the case runs unprivileged: --prefix outside $HOME would
     # (correctly) demand root, which would make this a test of sudo rather
     # than of signature verification.
-    set -- --release --version ${VER} --prefix /usr --yes "$@"
+    set -- --release --version "$VER" --prefix /usr --yes "$@"
     [ -n "$key" ] && set -- --pubkey "$key" "$@"
     out=$(env INVFS_CACHE_DIR="$d/cache" INVFS_RELEASE_BASE="http://127.0.0.1:$SIGPORT" \
           DESTDIR="$d/root" PREFIX=/usr \

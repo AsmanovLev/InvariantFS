@@ -13,7 +13,8 @@
 #   abuild -r
 #
 pkgname=invfs
-pkgver=${INVFS_APK_VERSION:-0.6.12}
+_releasever=${INVFS_APK_VERSION:-0.7.0-rc2}
+pkgver=${_releasever/-rc/_rc}
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
 url="https://github.com/AsmanovLev/InvariantFS"
@@ -24,10 +25,10 @@ license="GPL-2.0-only"
 depends="fuse3 zstd zlib gcompat"
 makedepends=""
 options="!strip !check"
-source="invfs-v${pkgver}-x86_64.tar.zst"
-sha256sums="af1b5a1da96b7c46e5a8434afb87b798c41941c3a4d628cce4904096a0e4e684  invfs-v0.6.12-x86_64.tar.zst"
+source="invfs-v${_releasever}-x86_64.tar.zst"
+sha256sums="ec19e282142c6719cf89511c00f9f49d2d05da1be32a3f32f315913cf8f79b08  invfs-v0.7.0-rc2-x86_64.tar.zst"
 
-builddir="$srcdir/invfs-v${pkgver}-x86_64"
+builddir="$srcdir/invfs-v${_releasever}-x86_64"
 
 package() {
 	cd "$builddir"
