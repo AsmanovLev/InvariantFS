@@ -812,7 +812,7 @@ static int tz_flush_one(invfs_volume *v, int binary)
             uint16_t cg = 0;
             if (z < 0) continue;
             if (vol_get_class(v, cand->inode_id, &cc, &ca, &cg) != 0) {
-                if (z != INVFS_ZONE_BINARY || !strchr(cand->name, '!'))
+                if (z != INVFS_ZONE_BINARY || !vol_internal_suffix(cand->name))
                     continue;
             } else if (!tz_flush_class_ok(binary, cc))
                 continue;

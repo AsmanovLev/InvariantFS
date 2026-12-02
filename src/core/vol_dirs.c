@@ -468,7 +468,7 @@ int vol_path_list_dir(invfs_volume *v, const char *dir,
  * NULL (REG defaults). Returns the inode id, 0 on failure. Data payloads are
  * WP-M8 (recipes), so a  node created here is always empty.
  *
- * WP135: NO '!' CHECK HERE, DELIBERATELY. This is not the user-name boundary:
+ * WP135: the suffix check belongs at the user-name boundary:
  * the containerpack lane creates its member inodes through vol_create_file
  * -> here, under names it mints itself ("x.zip!mbr0000-a.txt",
  * vol_cpack.c:3622 :3741 :3843 :3956). A check at this level refuses the
@@ -974,7 +974,7 @@ static int vol_unlink_impl(invfs_volume *v, const char *name)
          * per sibling, and the hold is depth-counted over a RECURSIVE mutex,
          * so it nests correctly instead of unlocking early.
          * Only regular files with non-zero size can own siblings. */
-        if (in.type == INVFS_ITYP_REG && in.size > 0 && strchr(name, '!') == NULL)
+        if (in.type == INVFS_ITYP_REG && in.size > 0 && !vol_internal_suffix(name))
             vol_delete_siblings(v, name);
         TL_MARK(4);
         if (!v->lazy_reclaim)
@@ -1243,7 +1243,7 @@ int vol_rename_siblings(invfs_volume *v, const char *old_name,
 
     if (!v || !old_name || !new_name) return -1;
     /* A member is never itself a container: moving one must not cascade. */
-    if (strchr(old_name, '!') || strchr(new_name, '!')) return 0;
+    if (vol_internal_suffix(old_name) || vol_internal_suffix(new_name)) return 0;
 
     {
         const char *norm = old_name[0] == '/' ? old_name + 1 : old_name;

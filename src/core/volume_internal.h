@@ -1082,112 +1082,18 @@ static inline int name_too_long_for_children(const char *name)
     return strlen(name) + INVFS_SIBLING_RESERVE > INVFS_MAX_NAME;
 }
 
-/* Does this name occupy the internal '!' namespace?
- *
- * '!' separates a container's own name from the sibling inodes its payload is
- * stored in: "x.tar" -> "x.tar!part0", "x.tar!recipe", "x.zip!mbr0000-a.txt".
- * The lanes mint those names by APPENDING "!<suffix>" to the name they were
- * given (vol_cpack.c:1232 :1266 :1369 :1403 :1537 :1780 :1923 :1925 :2902
- * :2903 :3000 :3245 :3641 :3683 :3838 :3864 :3923, vol_exer.c:266 :431,
- * vol_png.c:442 :734, vol_sweep.c:250 :458 :516), and the read path finds them
- * by appending the same suffix (vol_read.c:810 :827 :887 :962 :1072 :1168
- * :1204 :1584). It is therefore a RESERVED byte, and a user name carrying one
- * is not merely odd-looking: it is a name the read path will parse as a
- * container path (vol_read_named, vol_read.c:1390) and the unlink cascade
- * will try to purge as siblings (vol_delete_siblings, vol_records.c:250).
- *
- * WP135: for years nothing reserved it, so `a!b` was a legal user file and
- * `rm a` DESTROYED it -- the purge's "is this my sibling" test was a prefix
- * match on "name!" with no shape check -- while reporting success. The
- * reservation is checked here, at the name-introduction sites
- * (vol_create_node, vol_mkdir, vol_rename, vol_hardlink,
- * vol_write_begin), and NOT at lookup: a volume that already holds such a
- * name stays readable and unlinkable, so this is a restriction on creating
- * one, never a way to strand a file that is already there.
- *
- * The whole name is checked, not just the leaf. A '!' in a DIRECTORY
- * component cannot collide with a sibling -- the suffix is appended at the end
- * of the whole path -- but several predicates in the tree test the whole name
- * for a '!' (vol_dirs.c:679 skips the cascade, vol_sweep.c:695 :716 :773 :819
- * :1049 :1103 skip the lanes, vol_textzone.c:686, tools/invf-sweep.c:163 :244
- * :826). Allowing one and not the others would leave those predicates reading
- * a directory component as "internal" and silently skip the cascade or the
- * sweep for a real file. Reserved means reserved.
- *
- * COST, stated plainly: a tree containing a file or directory named with a '!'
- * -- legal on Linux -- can no longer be imported, and FUSE refuses to create
- * or rename one. That is a namespace restriction, and it is the price of the
- * alternative, which is silent destruction. Nothing shipped depends on it: the
- * only place a foreign string is interpolated into a sibling name,
- * cpack_mbr_name (vol_cpack.c:1917), runs it through cpack_sanitize
- * (vol_cpack.c:1902), which folds every byte outside [A-Za-z0-9._-] to '_' --
- * so a member called "a!b" becomes "a!mbr0000-a_b". tools/invf-sweep.c:340
- * and :414 build a "%s!%s" path only to RE-RENDER a name that already exists
- * for the dashboard; they mint nothing. */
-static inline int name_is_internal_ns(const char *name)
-{
-    return name && strchr(name, '!') != NULL;
-}
+/* A suffix minted by the decomposition code in the leaf component. */
+const char *vol_internal_suffix(const char *name);
 
-/* The same predicate, and it says why. Kept beside name_too_long, which
- * also refuses a name and explains itself -- a silent 0 from a create is
- * indistinguishable from ENOSPC or a corrupt volume to whoever called it, and
- * an operator who is told "rename it without the '!'" can act on it. */
 static inline int name_refused_internal_ns(const char *name)
 {
-    if (!name_is_internal_ns(name)) return 0;
-    fprintf(stderr, "invarifs: '!' is reserved: it separates a container from "
-            "its internal siblings ('x.tar' -> 'x.tar!part0'), so the name "
-            "'%.72s' is refused. Rename it without the '!'.\n", name);
+    if (!vol_name_uses_internal_suffix(name)) return 0;
+    fprintf(stderr, "invarifs: '!' is reserved in internal suffixes such as "
+            "'!part0' and '!recipe'; name '%.72s' was refused.\n", name);
     return 1;
 }
 
-/* WP136 -- THE OTHER HALF of the '!' question, and the one the sweep needs.
- *
- * name_is_internal_ns above asks "is this a name shape we have RESERVED?" --
- * a pure string question, answerable with no volume, and the right test at a
- * funnel that is about to mint a name. The sweep is not asking that. The
- * sweep is asking "is this one of OUR siblings?" -- that is, is this a name
- * this tree put there, as part of a container's decomposition -- so that it
- * can leave a container's own payload alone (WP10 12.7: a member belongs to
- * its container's batch, not to a whole-file lane).
- *
- * Those are different questions with different answers for a name a pre-WP135
- * build already left on the volume. WP135 answered the second with the first
- * -- `strchr(name, '!')` in five sweep lane guards -- and a user file `a!b`
- * was therefore excluded from every transform the filesystem performs, for
- * ever, silently, while the file beside it got the full treatment. Measured
- * at 300 files: 298 blocks (1.16 MiB) more for byte-identical content.
- *
- * Two parts, both necessary:
- *
- *   1. SHAPE. The suffix after the FIRST '!' must be one a lane actually
- *      mints (sib_suffix_is_internal, vol_records.c -- the list, and the
- *      minting site of each, live with it). `a!b`, `my!mbrt-backup.txt` and
- *      `notes!draft` are not shapes this tree produces.
- *   2. A LIVE CONTAINER. The prefix before that '!' must still name an inode
- *      on this volume. A shape on its own is not ownership: `ghost.txt!mbr0000-x`
- *      on a volume with no `ghost.txt` is a user's file that happens to spell
- *      its tail like one of ours, and a lane must not carve it up on that
- *      basis. A real sibling always has its container -- the lane creates the
- *      container first and the members after, and the unlink cascade that
- *      reclaims them runs from the container.
- *
- * WHY THIS CANNOT STRAND A NAME ALREADY ON DISK. It only ever NARROWS a
- * skip. Every call site changes from "skip anything with a '!'" to "skip only
- * what is provably ours", so the set of names a lane runs on grows and never
- * shrinks: there is no name for which this makes a transform unavailable. The
- * reservation itself is untouched -- a '!' is still refused at
- * vol_create_file_with_meta, vol_mkdir, vol_rename, the rename
- * destination, hardlink, symlink and special -- so nothing NEW can acquire one
- * either. And bit-exactness is not what is being traded: every lane a legacy
- * name now reaches still runs its own proof (decode-and-memcmp for the packs,
- * whole-path rebuild for PNGR, the size guard for the container lanes).
- *
- * Cost: one strchr per call, and a name lookup ONLY for the rare name that
- * has a '!' AND a minted suffix. A volume with no such name pays nothing --
- * which is every volume a shipped tool can build today.
- */
+/* True for a minted suffix whose container still exists. */
 int vol_name_is_container_sibling(invfs_volume *v, const char *name);
 
 /* WP-PACKED: the name of member `idx` of container `base`, exactly as the

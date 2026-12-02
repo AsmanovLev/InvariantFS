@@ -201,7 +201,7 @@ typedef struct {
  * coupling fails OPEN. A lane that mints a ninth suffix is not merely
  * un-purged; its siblings become permanent orphans, which is exactly the
  * leak this function exists to prevent (see its own header above). The
- * reservation in name_is_internal_ns (volume_internal.h) is what makes the
+ * reservation in vol_name_uses_internal_suffix is what makes the
  * hole unreachable for a suffix that does not exist yet; this list is what
  * protects the names already on disk.
  *
@@ -369,18 +369,6 @@ static int sib_segment_is_internal_shape(const char *suf, size_t n)
 }
 
 
-/* WP136 -- the shared "is this one of OUR siblings?" test. The contract, the
- * two halves and the cannot-strand argument are in volume_internal.h, beside
- * the reservation it is deliberately NOT the same as; do not re-derive them
- * here. The body is deliberately three short steps and no cleverness: a name
- * that fails either half is a USER name, and a user name is a lane's
- * business, not a sweep's.
- *
- * The FIRST '!' is the split point, matching the mint sites (every one of
- * them appends at the end of the whole path) and matching the shape list,
- * which describes a single suffix. `a!b!c` splits as prefix `a`, suffix
- * `b!c` -- and `b!c` is not a shape, so it is a user's name. Good.
- */
 static uint64_t g_reconciled;
 
 /* WP-LEG5-RECONCILE: every block a LIVE row names must be marked allocated.
@@ -456,20 +444,52 @@ int vol_bitmap_reconcile(invfs_volume *v)
     return (int)g_reconciled;
 }
 
+/* Test the rest of this component, starting at each possible delimiter.
+ * A container's own name can contain literal bangs. */
+static const char *internal_suffix(const char *component, const char *end)
+{
+    const char *p = component;
+
+    while (p < end) {
+        const char *bang = memchr(p, '!', (size_t)(end - p));
+        if (!bang) break;
+        if (bang > component &&
+            sib_suffix_is_internal(bang + 1, (size_t)(end - bang - 1)))
+            return bang;
+        p = bang + 1;
+    }
+    return NULL;
+}
+
+const char *vol_internal_suffix(const char *name)
+{
+    if (!name) return NULL;
+    const char *leaf = strrchr(name, '/');
+    leaf = leaf ? leaf + 1 : name;
+    return internal_suffix(leaf, leaf + strlen(leaf));
+}
+
+int vol_name_uses_internal_suffix(const char *name)
+{
+    for (const char *part = name; part && *part;) {
+        const char *end = strchr(part, '/');
+        if (!end) return internal_suffix(part, part + strlen(part)) != NULL;
+        if (internal_suffix(part, end)) return 1;
+        part = end + 1;
+    }
+    return 0;
+}
+
 int vol_name_is_container_sibling(invfs_volume *v, const char *name)
 {
     const char *bang;
-    size_t nlen, slen;
+    size_t nlen;
     char prefix[INVFS_MAX_NAME + 1];
     uint64_t container = 0;
 
     if (!name || !name[0]) return 0;
-    bang = strchr(name, '!');
-    if (!bang) return 0;                 /* the overwhelming majority: free */
-
-    slen = strlen(bang + 1);
-    if (!slen || slen >= 256) return 0;
-    if (!sib_suffix_is_internal(bang + 1, slen)) return 0;   /* not our shape */
+    bang = vol_internal_suffix(name);
+    if (!bang) return 0;
 
     nlen = (size_t)(bang - name);
     if (!nlen || nlen > INVFS_MAX_NAME) return 0;

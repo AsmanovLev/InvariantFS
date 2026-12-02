@@ -42,11 +42,8 @@
 #           Asserted by NAME, because a count cannot tell "t.tar!part0..3 were
 #           freed" from "one of each was".
 #
-#   Leg 3  THE BOUNDARY. Creating a '!'-bearing name through the mount must
-#           now be REFUSED, and invf-import must SKIP such a file and COUNT
-#           it -- a loud, counted refusal at write time instead of silent
-#           destruction at rm time. This is the cost of the fix, asserted so
-#           it cannot quietly change.
+#   Leg 3  FUSE must round-trip literal bangs and Unicode in user names
+#           and refuse names that collide with legacy decomposition suffixes.
 #
 #   Leg 4  fsck clean, and the volume opens -- the fix must not have left a
 #           volume in any state a reader has to special-case.
@@ -211,26 +208,27 @@ cmp "$WORK/exp_ab" "$WORK/cat_ab.bin" \
 
 # ---- LEG 3: the boundary --------------------------------------------
 #
-# The mount REFUSES a '!' name now. That refusal is the other half of the fix
-# and it is what makes the hole unreachable for a suffix nobody has invented
-# yet, so it is asserted here rather than left implied by LEG 1.
+echo "LEG 3: literal bangs work and decomposition suffixes are reserved"
 
-echo "LEG 3: a '!' name is now refused at create, and counted at import"
+mnt_up l3
+mkdir "$MNT/4orce!" &&
+    cp "$WORK/pay_ab" "$MNT/4orce!/日本語 🎵!.mp3" &&
+    mv "$MNT/4orce!/日本語 🎵!.mp3" "$MNT/4orce!/remix!.mp3" &&
+    cmp -s "$WORK/pay_ab" "$MNT/4orce!/remix!.mp3" \
+    && pass "FUSE round-trips Unicode and literal bangs" \
+    || fail "FUSE failed the Unicode/bang round-trip"
 
-mnt_up l3   # the LEG 1 volume again; it is a normal volume that happens to
-            # hold a legacy '!' name, and refusing a NEW one is the assertion
-
-if cp "$WORK/pay_ab" "$MNT/new!name" 2>"$WORK/err.create"; then
-    fail "creating 'new!name' through the mount SUCCEEDED -- '!' is not reserved"
+if cp "$WORK/pay_ab" "$MNT/new!part0" 2>"$WORK/err.create"; then
+    fail "creating 'new!part0' through the mount SUCCEEDED -- suffix is not reserved"
 else
-    pass "creating 'new!name' through the mount is REFUSED"
+    pass "creating 'new!part0' through the mount is REFUSED"
 fi
-[ -e "$MNT/new!name" ] && fail "'new!name' exists despite the refusal" \
-                        || pass "'new!name' is not on the volume"
+[ -e "$MNT/new!part0" ] && fail "'new!part0' exists despite the refusal" \
+                        || pass "'new!part0' is not on the volume"
 # The explanation is printed by the DAEMON, so it is in the mount log -- not
 # in the client's stderr, which only ever carries cp's own diagnostics.
 grep -q "reserved" "$WORK/fuse.l3.log" \
-    && pass "the daemon logged WHY ('!' is reserved)" \
+    && pass "the daemon logged WHY (internal suffix is reserved)" \
     || fail "the refusal did not explain itself; see $WORK/fuse.l3.log"
 
 # the errno must not be ENOSPC: every core create returns 0 for every kind of
@@ -309,21 +307,26 @@ else
     pass "t.tar itself is gone"
 fi
 
-# ---- LEG 3b: invf-import skips and COUNTS a '!' name ---------------
+# ---- LEG 3b: invf-import preserves literal bangs -------------------
 
-echo "LEG 3b: invf-import skips a '!'-bearing file and counts it"
+echo "LEG 3b: invf-import stores literal bangs and skips internal suffixes"
 
 mkdir -p "$WORK/in2"
 cp "$WORK/pay_ab" "$WORK/in2/ok_plain"
-cp "$WORK/pay_ab" "$WORK/in2/won't!be!here"
+cp "$WORK/pay_ab" "$WORK/in2/literal!"
+cp "$WORK/pay_ab" "$WORK/in2/collision!part0"
 rm -f "$IMG"
 "$B/invf-mkfs" "$IMG" 64 >"$WORK/mkfs3.log" 2>&1 || die "invf-mkfs (leg 3b) failed"
 "$B/invf-import" "$IMG" "$WORK/in2" >"$WORK/import2.log" 2>&1 || die "invf-import (leg 3b) failed"
 
 "$B/invf-ls" "$IMG" > "$WORK/ls5.txt" 2>&1
-grep -q "won't" "$WORK/ls5.txt" \
-    && fail "invf-import stored a '!' name anyway" \
-    || pass "invf-import did NOT store the '!' name"
+grep -qF "collision!part0" "$WORK/ls5.txt" \
+    && fail "invf-import stored the reserved suffix" \
+    || pass "invf-import skipped the reserved suffix"
+"$B/invf-cat" "$IMG" "literal!" > "$WORK/imported-literal" &&
+    cmp -s "$WORK/pay_ab" "$WORK/imported-literal" \
+    && pass "invf-import preserved a literal bang byte-exactly" \
+    || fail "invf-import lost the literal bang or its content"
 grep -q "ok_plain" "$WORK/ls5.txt" \
     && pass "invf-import still stored the ordinary name (the skip is selective)" \
     || fail "invf-import lost the ordinary name too"

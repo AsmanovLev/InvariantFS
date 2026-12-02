@@ -1846,28 +1846,11 @@ done:
     return 0;
 }
 
-/* WP135: '!' is reserved -- it separates a container from the internal
- * sibling inodes its payload lives in ("x.tar" -> "x.tar!part0"). Core refuses
- * such a name where it is introduced (name_is_internal_ns,
- * src/core/volume_internal.h: vol_create_node, vol_mkdir,
- * vol_rename, vol_hardlink, vol_write_begin), and that check is what
- * makes the hole unreachable. This is not that check -- it is the ERRNO.
- *
- * Every core create returns 0 for every kind of failure, and these callers
- * turn a 0 into -ENOSPC (invf_create below is the clearest case: "create
- * empty file immediately so getattr-after-create works"). So without this the
- * operator sees "No space left on device" on a volume with gigabytes free and
- * goes looking for a full disk. EINVAL is the honest errno for a name the
- * filesystem will not accept, and the message says which byte and why, so the
- * remedy is in the error rather than in a source file. */
 static int fuse_reserved_name(const char *path)
 {
-    if (!path || !strchr(path, '!'))
+    if (!vol_name_uses_internal_suffix(path))
         return 0;
-    fprintf(stderr,
-            "invf: '!' is reserved: it separates a container from its "
-            "internal siblings ('x.tar' -> 'x.tar!part0'), so '%s' is refused. "
-            "Rename it without the '!'.\n", path);
+    fprintf(stderr, "invf: reserved decomposition suffix in '%s'\n", path);
     return 1;
 }
 

@@ -50,7 +50,7 @@
  *   !exrN        vol_exer.c:266 :431, vol_read.c:1168
  *   !jxl         vol_png.c:442 :734, vol_sweep.c:516, vol_read.c:1072
  *
- * Leg D is the boundary: a user-supplied name containing '!' must be refused
+ * Leg D is the boundary: a name using an internal suffix must be refused
  * at create, which is what makes the hole structurally unreachable rather
  * than dependent on the enumerated set above holding forever.
  *
@@ -484,7 +484,7 @@ static void leg_c_every_real_shape_is_collected(void)
        (int)(sizeof shapes / sizeof shapes[0]), n_after);
 }
 
-/* LEG D -- the boundary. Reserving '!' in user names is what makes the hole
+/* LEG D -- the boundary. Reserving decomposition suffixes is what makes the hole
  * unreachable for a tag that does not exist yet; assert the refusal.
  *
  * It asserts at the places a USER name actually enters, which is NOT
@@ -513,8 +513,8 @@ static void leg_c_every_real_shape_is_collected(void)
  * library test, and the e2e suite covers them through the mount. */
 static void leg_d_boundary_refuses_bang(void)
 {
-    static const char *const N = "bang!name";
-    info("LEG D: a user-supplied name containing '!' is refused at every "
+    static const char *const N = "bang!part0";
+    info("LEG D: a user-supplied name with a decomposition suffix is refused at every "
          "user-name boundary");
 
     ok(vol_replace_file(g_v, N, (const uint8_t *)"X", 1) == 0,
@@ -531,16 +531,16 @@ static void leg_d_boundary_refuses_bang(void)
     ok(!live(N), "'%s' is not on the volume after vol_create_file_with_meta",
        N);
 
-    ok(vol_create_symlink(g_v, "bang!link", "/target") == 0,
+    ok(vol_create_symlink(g_v, "bang!recipe", "/target") == 0,
        "vol_create_symlink(\"%s\") is REFUSED", N);
-    ok(!live("bang!link"), "'bang!link' is not on the volume");
+    ok(!live("bang!recipe"), "'bang!recipe' is not on the volume");
 
-    ok(vol_create_special(g_v, "bang!fifo", INVFS_ITYP_FIFO, 0644, 0) == 0,
-       "vol_create_special(\"bang!fifo\") is REFUSED");
-    ok(!live("bang!fifo"), "'bang!fifo' is not on the volume");
+    ok(vol_create_special(g_v, "bang!mbrmap", INVFS_ITYP_FIFO, 0644, 0) == 0,
+       "vol_create_special(\"bang!mbrmap\") is REFUSED");
+    ok(!live("bang!mbrmap"), "'bang!mbrmap' is not on the volume");
 
-    ok(vol_mkdir(g_v, "bang!dir") == 0, "vol_mkdir(\"bang!dir\") is REFUSED");
-    ok(!live("bang!dir"), "'bang!dir' is not on the volume");
+    ok(vol_mkdir(g_v, "bang!cover0") == 0, "vol_mkdir(\"bang!cover0\") is REFUSED");
+    ok(!live("bang!cover0"), "'bang!cover0' is not on the volume");
 
     /* rename: the TARGET is refused; the SOURCE must stay usable so a file
      * already on the reserved namespace can be moved OFF it. */
@@ -555,6 +555,17 @@ static void leg_d_boundary_refuses_bang(void)
        "CONTROL: vol_replace_file(\"plain-dst\") still succeeds");
     ok(reads_exact("plain-dst", "Y"),
        "CONTROL: the ordinary name reads back byte-exact");
+
+    ok(vol_mkdir(g_v, "4orce!") != 0, "mkdir accepts a literal bang");
+    ok(vol_replace_file(g_v, "4orce!/日本語 🎵!.mp3",
+                        (const uint8_t *)"music", 5) != 0,
+       "create accepts Unicode and literal bangs");
+    ok(vol_rename(g_v, "4orce!/日本語 🎵!.mp3", "4orce!/remix!.mp3") == 0,
+       "rename accepts a literal bang");
+    ok(reads_exact("4orce!/remix!.mp3", "music"),
+       "renamed file reads back byte-exact");
+    ok(vol_mkdir(g_v, "4orce!/collision!part0") == 0,
+       "a decomposition suffix remains reserved inside a bang directory");
 }
 
 /* ---- --stage <image> ------------------------------------------------
