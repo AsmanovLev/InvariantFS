@@ -6,7 +6,14 @@ CC      ?= gcc
 SRC     := src
 OUT     := bin
 OBJ     := build/obj
-VERSION_GIT := $(shell git describe --always --tags 2>/dev/null | sed 's/-.*//')
+# The NEAREST TAG, verbatim -- never `sed 's/-.*//'` on `git describe` output.
+# That cut at the first hyphen, so a pre-release tag `v0.7.0-rc1` became
+# `v0.7.0`: `make release` then named the artifact after a final release that
+# does not exist while PKGBUILD/spec/ebuild still looked for the previous one
+# -- the same "No such file or directory" that cost three red packaging runs
+# on 2026-11-27. `--abbrev=0` answers the tag itself at any distance; the
+# `--always` form stays only as the no-tags-in-this-repo fallback.
+VERSION_GIT := $(shell git describe --tags --abbrev=0 2>/dev/null || git describe --always --tags 2>/dev/null)
 # A build from a SOURCE TARBALL has no .git -- and a tarball build is exactly
 # what the Debian/Arch/Gentoo/Void recipes do, so `git describe` answers
 # nothing. The old `|| echo unknown` never fired (the pipeline's status is
