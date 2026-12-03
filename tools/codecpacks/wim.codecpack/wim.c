@@ -683,6 +683,7 @@ static int cmd_extract_batch(const char *in, const char *tbl, const char *dir)
     char *text = NULL;
     long tlen;
     uint8_t *seen = NULL;
+    const member_t **by_idx = NULL;
     size_t pos = 0;
     int rc;
 
@@ -703,8 +704,13 @@ static int cmd_extract_batch(const char *in, const char *tbl, const char *dir)
     fclose(ft);
     ft = NULL;
 
+    by_idx = (const member_t **)calloc(pl.nmem + 1, sizeof(*by_idx));
     seen = (uint8_t *)calloc(pl.nmem + 1, 1);
-    if (!seen) goto out;
+    if (!by_idx || !seen) goto out;
+    for (size_t mi = 0; mi < pl.nmem; mi++) {
+        if (pl.members[mi].idx <= pl.nmem)
+            by_idx[pl.members[mi].idx] = &pl.members[mi];
+    }
 
     while (pos < (size_t)tlen) {
         char *line = text + pos;
@@ -729,7 +735,7 @@ static int cmd_extract_batch(const char *in, const char *tbl, const char *dir)
         *endp = 0;
         usize = strtoull(endp + 1, &endp, 10);
         if (!endp || endp[0] != 0) goto out;
-        m = find_member(&pl, idx);
+        m = (idx <= pl.nmem && by_idx[idx]) ? by_idx[idx] : find_member(&pl, idx);
         if (!m) goto out;                       /* not a member of this WIM */
         if (seen[m->idx]) goto out;             /* the FS table never repeats */
         seen[m->idx] = 1;
@@ -755,6 +761,7 @@ out:
     if (f) fclose(f);
     free(text);
     free(seen);
+    free((void *)by_idx);
     plan_free(&pl);
     return rc;
 }

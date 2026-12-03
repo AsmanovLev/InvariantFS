@@ -776,17 +776,20 @@ static int parse_exfat(fs_t *f, const uint8_t *b)
     if (spc_shift > 16) { note("exFAT cluster too large"); return -1; }
     f->clus = 512ull << spc_shift;
     if (f->clus > MAX_CLUS_BYTES) { note("exFAT cluster too large"); return -1; }
-    if (vol_len == 0 || vol_len * 512 > f->img_size) {
+    if (vol_len == 0 || vol_len > f->img_size / 512) {
         note("exFAT volume length exceeds the file (truncated?)");
         return -1;
     }
     if (cc == 0 || cc > MAX_CLUSTERS) { note("exFAT cluster count out of bounds"); return -1; }
+    if (fat_off_s > vol_len || fat_len_s > vol_len - fat_off_s || heap_s > vol_len) {
+        note("exFAT regions exceed the volume");
+        return -1;
+    }
     f->fat_off = fat_off_s * 512;
     f->fat_len = fat_len_s * 512;
     f->data_off = heap_s * 512;
     f->clus_count = (uint32_t)cc;
-    if (f->fat_off + f->fat_len > vol_len * 512 ||
-        f->data_off + (uint64_t)cc * f->clus > vol_len * 512) {
+    if ((uint64_t)cc > (vol_len * 512 - f->data_off) / f->clus) {
         note("exFAT regions exceed the volume");
         return -1;
     }

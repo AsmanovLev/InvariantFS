@@ -10,6 +10,15 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/types.h>
+#ifndef _WIN32
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#endif
 
 #define INVF_PLUGIN_IPC_MAGIC        0x504F4F4C49564653ULL /* "POOLIVFS" */
 #define INVF_PLUGIN_IPC_VERSION      2   /* v2: + req.extract_idx, in-memory buffers, CAS slot lock */
@@ -110,5 +119,94 @@ typedef struct invf_plugin_pool_hdr {
 } invf_plugin_pool_hdr;
 
 #pragma pack(pop)
+
+#ifndef _WIN32
+static inline int invf_plugin_slot_range_ok(uint64_t off, uint64_t len)
+{
+    return off <= (uint64_t)INVF_SLOT_DATA_CAP &&
+           len <= (uint64_t)INVF_SLOT_DATA_CAP - off;
+}
+
+static inline int invf_plugin_verify_private_dir(const char *dir)
+{
+    struct stat st;
+    if (!dir || !dir[0] || lstat(dir, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return -1;
+    if (st.st_uid != geteuid()) return -1;
+    if ((st.st_mode & 0077) != 0) return -1;
+    return 0;
+}
+
+static inline int invf_plugin_ensure_private_dir(const char *dir)
+{
+    struct stat st;
+    if (!dir || !dir[0]) return -1;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+        return -1;
+    if ((st.st_mode & 0077) != 0 && chmod(dir, 0700) != 0) return -1;
+    return invf_plugin_verify_private_dir(dir);
+}
+
+static inline int invf_plugin_default_sock_path(char *out, size_t cap, int create_dir)
+{
+    const char *env = getenv("INVFS_PLUGIN_SOCK");
+    const char *xdg;
+    char dir[4096];
+
+    if (!out || cap < 16) return -1;
+    if (env && env[0]) {
+        int n = snprintf(out, cap, "%s", env);
+        return (n > 0 && (size_t)n < cap) ? 0 : -1;
+    }
+
+    xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] && invf_plugin_verify_private_dir(xdg) == 0) {
+        int dn = snprintf(dir, sizeof dir, "%s/invfs", xdg);
+        if (dn > 0 && (size_t)dn < sizeof dir) {
+            if (!create_dir || invf_plugin_ensure_private_dir(dir) == 0) {
+                int n = snprintf(out, cap, "%s/plugin_pool.sock", dir);
+                if (n > 0 && (size_t)n < cap) return 0;
+            }
+        }
+    }
+
+    if (snprintf(dir, sizeof dir, "/tmp/invfs-plugin-%lu",
+                 (unsigned long)geteuid()) >= (int)sizeof dir)
+        return -1;
+    if (create_dir && invf_plugin_ensure_private_dir(dir) != 0) return -1;
+    {
+        int n = snprintf(out, cap, "%s/plugin_pool.sock", dir);
+        return (n > 0 && (size_t)n < cap) ? 0 : -1;
+    }
+}
+
+static inline int invf_plugin_default_shm_name(char *out, size_t cap)
+{
+    const char *env = getenv("INVFS_PLUGIN_SHM");
+    int n;
+
+    if (!out || cap < 8) return -1;
+    if (env && env[0] == '/' && env[1] && !strchr(env + 1, '/')) {
+        n = snprintf(out, cap, "%s", env);
+        return (n > 0 && (size_t)n < cap) ? 0 : -1;
+    }
+    n = snprintf(out, cap, "%s_%lu", INVF_PLUGIN_DEFAULT_SHM_NAME,
+                 (unsigned long)geteuid());
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+#ifdef __USE_GNU
+static inline int invf_plugin_check_peercred(int sock)
+{
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
+        len != sizeof(cred))
+        return -1;
+    return (cred.uid == geteuid()) ? 0 : -1;
+}
+#endif
+#endif
 
 #endif /* INVF_PLUGIN_IPC_H */

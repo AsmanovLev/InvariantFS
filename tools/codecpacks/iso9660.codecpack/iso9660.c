@@ -147,6 +147,7 @@ typedef struct {
     range_t  *ranges;                   /* member complement */
     size_t    nrng;
     uint32_t  ndirs;                    /* walk caps */
+    uint64_t  dir_bytes;                /* live recursive directory heap */
 } plan_t;
 
 /* ---------------- integer + I/O helpers ---------------- */
@@ -398,12 +399,14 @@ static int iso_dir(plan_t *p, FILE *f, uint64_t blk, uint64_t lba,
 
     if (depth > DIR_MAX_DEPTH) return -1;
     if (dlen == 0 || dlen > DIR_MAX_BYTES) return -1;
+    if (dlen > DIR_MAX_BYTES - p->dir_bytes) return -1;
     base = lba * blk;
     if (base > p->img_size || dlen > p->img_size - base) return -1;
     if (++p->ndirs > DIR_MAX_COUNT) return -1;
     d = (uint8_t *)malloc((size_t)dlen);
     if (!d) return -1;
     if (read_at(f, base, d, (size_t)dlen) != 0) { free(d); return -1; }
+    p->dir_bytes += dlen;
     for (i = 0; i < dlen; ) {
         unsigned rl = d[i];
         isorec_t r;
@@ -426,6 +429,7 @@ static int iso_dir(plan_t *p, FILE *f, uint64_t blk, uint64_t lba,
             break;
         }
     }
+    p->dir_bytes -= dlen;
     free(d);
     return rc;
 }
@@ -910,6 +914,7 @@ typedef struct {
                                          * array that names part_num: what a
                                          * long_ad's partition reference is */
     uint32_t ndirs;                     /* walk caps */
+    uint64_t dir_bytes;                 /* live recursive directory heap */
     uint8_t  root[UDF_BLK];             /* scratch for a descriptor read */
 } udf_t;
 
@@ -1070,14 +1075,14 @@ static int udf_fe(FILE *f, const udf_t *u, uint32_t lb, fe_t *fe)
 
 /* A directory's data as one contiguous buffer (holes read as zeros, which is
  * what a hole means). *out is malloc'd. 0 = ok, 3 = decline. */
-static int udf_dir_data(FILE *f, const udf_t *u, const fe_t *fe,
+static int udf_dir_data(FILE *f, udf_t *u, const fe_t *fe,
                         uint8_t **out, uint64_t *out_len)
 {
     uint64_t total = fe->info_len, pos = 0;
     unsigned esz, i;
     uint8_t *d;
 
-    if (total > DIR_MAX_BYTES) return 3;
+    if (total > DIR_MAX_BYTES || total > DIR_MAX_BYTES - u->dir_bytes) return 3;
     d = (uint8_t *)calloc(1, total ? (size_t)total : 1);
     if (!d) return 3;
     if (fe->adtype == 3) {                       /* data embedded in the FE */
@@ -1155,6 +1160,8 @@ static int udf_walk(plan_t *p, FILE *f, udf_t *u, uint32_t lb, int depth)
     if (++u->ndirs > DIR_MAX_COUNT) return 3;
     if (udf_fe(f, u, lb, &fe) != 0) return 3;
     if (udf_dir_data(f, u, &fe, &d, &len) != 0) return 3;
+    u->dir_bytes += len;
+    int rc = 3;
     while (i + 38 <= len) {
         const uint8_t *fid;
         uint8_t ch;
@@ -1168,7 +1175,7 @@ static int udf_walk(plan_t *p, FILE *f, udf_t *u, uint32_t lb, int depth)
             i = (i / UDF_BLK + 1) * UDF_BLK;
             continue;
         }
-        if (!udf_tag_ok(d + i, (size_t)(len - i), 257)) { free(d); return 3; }
+        if (!udf_tag_ok(d + i, (size_t)(len - i), 257)) goto out;
         fid = d + i;
         ch = fid[18];
         lifi = fid[19];
@@ -1176,7 +1183,7 @@ static int udf_walk(plan_t *p, FILE *f, udf_t *u, uint32_t lb, int depth)
         udf_lad(fid + 20, &icb);
         tl = 38ull + lifi + liu;
         tl = (tl + 3) & ~3ull;                   /* 4-byte aligned FIDs */
-        if (i + tl > len) { free(d); return 3; }
+        if (i + tl > len) goto out;
         sname[0] = 0;
         if (lifi) {
             const uint8_t *nm = fid + 38;
@@ -1195,8 +1202,7 @@ static int udf_walk(plan_t *p, FILE *f, udf_t *u, uint32_t lb, int depth)
                                  (char)c : '_';
                 }
             } else {
-                free(d);
-                return 3;                        /* unknown compression id */
+                goto out;                        /* unknown compression id */
             }
             sname[w] = 0;
         }
@@ -1204,16 +1210,18 @@ static int udf_walk(plan_t *p, FILE *f, udf_t *u, uint32_t lb, int depth)
         /* parent (0x08), deleted (0x04) and metadata (0x10) FIDs are not
          * members; a zero-length identifier is the parent entry */
         if (!lifi || (ch & 0x0C) || (ch & 0x10)) continue;
-        if (icb.part != u->part_index) { free(d); return 3; }
+        if (icb.part != u->part_index) goto out;
         if (ch & 0x02) {
-            if (udf_walk(p, f, u, icb.lb, depth + 1) != 0) { free(d); return 3; }
+            if (udf_walk(p, f, u, icb.lb, depth + 1) != 0) goto out;
         } else if (udf_file_members(p, f, u, icb.lb, sname) != 0) {
-            free(d);
-            return 3;
+            goto out;
         }
     }
+    rc = 0;
+out:
+    u->dir_bytes -= len;
     free(d);
-    return 0;
+    return rc;
 }
 
 static int udf_parse(FILE *f, plan_t *p)

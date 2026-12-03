@@ -1442,8 +1442,12 @@ static int cmd_extract_batch(const char *argv0, const char *in,
         if (idx >= pl.nmem) goto out;        /* not a member of this archive */
         if (seen[idx]) goto out;             /* the FS table never repeats */
         seen[idx] = 1;
-        for (i = 0; i < pl.nmem; i++)
-            if (pl.members[i].idx == (uint32_t)idx) { m = &pl.members[i]; break; }
+        if (pl.members[idx].idx == (uint32_t)idx) {
+            m = &pl.members[idx];
+        } else {
+            for (i = 0; i < pl.nmem; i++)
+                if (pl.members[i].idx == (uint32_t)idx) { m = &pl.members[i]; break; }
+        }
         if (!m || m->usize != usize) goto out;
 
         {

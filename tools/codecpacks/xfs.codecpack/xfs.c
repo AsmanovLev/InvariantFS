@@ -522,14 +522,24 @@ static void bmbt_rec(const uint8_t *p, ext_t *e)
 /* collect a data fork's extent records (EXTENTS inline, or a single-level
  * BTREE root pointing at BMAP/BMA3 leaves). Records come back sorted by
  * startoff; that order is validated. */
+static uint32_t xfs_fork_space(const img_t *im, const uint8_t *di, uint64_t ino, int fb)
+{
+    if (fb < 0 || (uint32_t)fb > im->inodesize)
+        decline("inode %" PRIu64 ": bad fork base", ino);
+    uint32_t max_space = im->inodesize - (uint32_t)fb;
+    uint32_t fs = di[DI_FORKOFF] ? (uint32_t)di[DI_FORKOFF] * 8 : max_space;
+    if (fs > max_space)
+        decline("inode %" PRIu64 ": DI_FORKOFF (%u) overflows inode", ino, fs);
+    return fs;
+}
+
 static ext_t *get_extents(img_t *im, uint64_t ino, const uint8_t *di,
                           size_t *n_out)
 {
     int      fmt = di[DI_FORMAT];
     uint32_t nextents = be32(di + DI_NEXTENTS);
     int      fb = fork_base(im, di);
-    uint32_t fork_space = di[DI_FORKOFF] ? (uint32_t)di[DI_FORKOFF] * 8
-                                         : im->inodesize - (uint32_t)fb;
+    uint32_t fork_space = xfs_fork_space(im, di, ino, fb);
     ext_t   *ex;
     size_t   n = 0, i;
     uint64_t prev_end = 0;
@@ -548,6 +558,8 @@ static ext_t *get_extents(img_t *im, uint64_t ino, const uint8_t *di,
         for (i = 0; i < nextents; i++)
             bmbt_rec(di + fb + i * 16, &ex[n++]);
     } else if (fmt == FMT_BTREE) {
+        if (fork_space < 4)
+            decline("inode %" PRIu64 ": btree fork truncated", ino);
         uint16_t level = be16(di + fb), nrecs = be16(di + fb + 2);
         uint32_t maxrecs = (fork_space - 4) / 16;
         uint32_t lbhdr = im->v5 ? 72 : 24;
@@ -670,8 +682,7 @@ static void walk_dir(img_t *im, uint64_t ino, unsigned depth)
          * depending on the header's i8count */
         int      fb = fork_base(im, di);
         uint64_t dsz = be64(di + DI_SIZE);
-        uint32_t fork_space = di[DI_FORKOFF] ? (uint32_t)di[DI_FORKOFF] * 8
-                                             : im->inodesize - (uint32_t)fb;
+        uint32_t fork_space = xfs_fork_space(im, di, ino, fb);
         const uint8_t *p, *end;
         uint32_t count, isz, i;
         if (dsz > fork_space || dsz < 3) {

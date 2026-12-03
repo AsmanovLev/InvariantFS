@@ -60,7 +60,8 @@ static int receive_fds(int sock, int *fd1, int *fd2, int *slot_idx)
         return -1;
 
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (!cmsg || cmsg->cmsg_type != SCM_RIGHTS)
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len != CMSG_LEN(sizeof(int) * 2))
         return -1;
 
     int *fds = (int *)CMSG_DATA(cmsg);
@@ -71,32 +72,47 @@ static int receive_fds(int sock, int *fd1, int *fd2, int *slot_idx)
 
 bool invfs_plugin_pool_is_available(void)
 {
-    return (access("/tmp/invfs_plugin_pool.sock", F_OK) == 0);
+    char sock_path[512];
+    if (invf_plugin_default_sock_path(sock_path, sizeof sock_path, 0) != 0)
+        return false;
+    return (access(sock_path, F_OK) == 0);
 }
 
 int invfs_plugin_pool_connect(void)
 {
+    char shm_name[128];
+    char sock_path[512];
+
     pthread_mutex_lock(&g_init_lock);
     if (g_connected) {
         pthread_mutex_unlock(&g_init_lock);
         return 0;
     }
 
-    /* Open shared memory */
-    int shm_fd = shm_open(INVF_PLUGIN_DEFAULT_SHM_NAME, O_RDWR, 0666);
+    if (invf_plugin_default_shm_name(shm_name, sizeof shm_name) != 0 ||
+        invf_plugin_default_sock_path(sock_path, sizeof sock_path, 0) != 0 ||
+        strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
+
+    /* Open shared memory and verify ownership, permissions, and size */
+    int shm_fd = shm_open(shm_name, O_RDWR, 0600);
     if (shm_fd < 0) {
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
 
     struct stat st;
-    if (fstat(shm_fd, &st) < 0) {
+    if (fstat(shm_fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 ||
+        st.st_size < (off_t)sizeof(invf_plugin_pool_hdr)) {
         close(shm_fd);
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
 
-    void *mem = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    void *mem = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (mem == MAP_FAILED) {
         close(shm_fd);
         pthread_mutex_unlock(&g_init_lock);
@@ -104,29 +120,48 @@ int invfs_plugin_pool_connect(void)
     }
 
     invf_plugin_pool_hdr *hdr = (invf_plugin_pool_hdr *)mem;
-    if (hdr->magic != INVF_PLUGIN_IPC_MAGIC || !hdr->daemon_alive) {
-        munmap(mem, st.st_size);
+    if (hdr->magic != INVF_PLUGIN_IPC_MAGIC ||
+        hdr->version != INVF_PLUGIN_IPC_VERSION ||
+        !hdr->daemon_alive ||
+        hdr->num_slots < 1 || hdr->num_slots > INVF_PLUGIN_MAX_WORKERS ||
+        hdr->total_size > (uint64_t)st.st_size) {
+        munmap(mem, (size_t)st.st_size);
         close(shm_fd);
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
 
     int n_workers = (int)hdr->num_slots;
-    if (n_workers > INVF_PLUGIN_MAX_WORKERS) n_workers = INVF_PLUGIN_MAX_WORKERS;
+    size_t need_size = sizeof(invf_plugin_pool_hdr) + (size_t)n_workers * sizeof(invf_plugin_slot);
+    if (need_size > (size_t)st.st_size) {
+        munmap(mem, (size_t)st.st_size);
+        close(shm_fd);
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
+
+    for (int i = 0; i < INVF_PLUGIN_MAX_WORKERS; i++) {
+        g_slots[i].req_efd = -1;
+        g_slots[i].resp_efd = -1;
+        g_slots[i].slot_idx = -1;
+        g_slots[i].slot = NULL;
+    }
 
     /* Connect to control socket N times to receive eventfd descriptors for each slot */
     uint8_t *slot_base = (uint8_t *)mem + sizeof(invf_plugin_pool_hdr);
+    bool seen[INVF_PLUGIN_MAX_WORKERS] = { false };
 
     for (int i = 0; i < n_workers; i++) {
-        int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+        int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (sock < 0) goto fail;
 
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
-        strncpy(addr.sun_path, "/tmp/invfs_plugin_pool.sock", sizeof(addr.sun_path) - 1);
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 
-        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+            invf_plugin_check_peercred(sock) != 0) {
             close(sock);
             goto fail;
         }
@@ -138,11 +173,12 @@ int invfs_plugin_pool_connect(void)
         }
         close(sock);
 
-        if (slot_idx < 0 || slot_idx >= n_workers) {
-            close(req_efd);
-            close(resp_efd);
+        if (slot_idx < 0 || slot_idx >= n_workers || req_efd < 0 || resp_efd < 0 || seen[slot_idx]) {
+            if (req_efd >= 0) close(req_efd);
+            if (resp_efd >= 0) close(resp_efd);
             goto fail;
         }
+        seen[slot_idx] = true;
 
         g_slots[slot_idx].req_efd = req_efd;
         g_slots[slot_idx].resp_efd = resp_efd;
@@ -286,18 +322,35 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
 
     /* Check if in-memory payload exceeds slot data capacity: if so, spill to disk! */
     if (in_len > (INVF_SLOT_DATA_CAP / 2) || out_cap > (INVF_SLOT_DATA_CAP / 2)) {
-        /* Spill-to-disk path: write input buffer to a scratch file */
-        char spill_in[256], spill_out[256];
-        snprintf(spill_in, sizeof(spill_in), "/dev/shm/invfs_spill_in_%d_%lu.tmp", getpid(), (unsigned long)pthread_self());
-        snprintf(spill_out, sizeof(spill_out), "/dev/shm/invfs_spill_out_%d_%lu.tmp", getpid(), (unsigned long)pthread_self());
+        /* Spill-to-disk inside an owner-only 0700 directory using O_EXCL */
+        char spill_root[128], spill_dir[192], spill_in[256], spill_out[256];
+        if (snprintf(spill_root, sizeof(spill_root), "/dev/shm/invfs-spill-%lu",
+                     (unsigned long)geteuid()) >= (int)sizeof(spill_root) ||
+            invf_plugin_ensure_private_dir(spill_root) != 0)
+            return -1;
+        if (snprintf(spill_dir, sizeof(spill_dir), "%s/req-XXXXXX", spill_root) >= (int)sizeof(spill_dir) ||
+            !mkdtemp(spill_dir))
+            return -1;
+        snprintf(spill_in, sizeof(spill_in), "%s/in.tmp", spill_dir);
+        snprintf(spill_out, sizeof(spill_out), "%s/out.tmp", spill_dir);
 
         if (in_buf && in_len > 0) {
-            int fd = open(spill_in, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-            if (fd < 0) return -1;
-            if (write(fd, in_buf, in_len) != (ssize_t)in_len) {
-                close(fd);
-                unlink(spill_in);
+            int fd = open(spill_in, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                rmdir(spill_dir);
                 return -1;
+            }
+            size_t off = 0;
+            while (off < in_len) {
+                ssize_t w = write(fd, in_buf + off, in_len - off);
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) continue;
+                    close(fd);
+                    unlink(spill_in);
+                    rmdir(spill_dir);
+                    return -1;
+                }
+                off += (size_t)w;
             }
             close(fd);
         }
@@ -306,12 +359,23 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
                                                  (in_buf && in_len > 0) ? spill_in : NULL,
                                                  NULL, spill_out, recipe_path, NULL);
         if (rc == 0 && out_buf && out_len) {
-            int fd = open(spill_out, O_RDONLY);
+            int fd = open(spill_out, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (fd >= 0) {
                 struct stat st;
-                if (fstat(fd, &st) == 0 && (size_t)st.st_size <= out_cap) {
-                    if (read(fd, out_buf, st.st_size) == st.st_size) {
-                        *out_len = (size_t)st.st_size;
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                    st.st_size >= 0 && (uint64_t)st.st_size <= (uint64_t)out_cap) {
+                    size_t need = (size_t)st.st_size;
+                    size_t off = 0;
+                    while (off < need) {
+                        ssize_t r = read(fd, out_buf + off, need - off);
+                        if (r <= 0) {
+                            if (r < 0 && errno == EINTR) continue;
+                            break;
+                        }
+                        off += (size_t)r;
+                    }
+                    if (off == need) {
+                        *out_len = need;
                     } else rc = -1;
                 } else rc = -1;
                 close(fd);
@@ -320,8 +384,14 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
 
         if (in_buf && in_len > 0) unlink(spill_in);
         unlink(spill_out);
+        rmdir(spill_dir);
         return rc;
     }
+
+    uint64_t out_off = ((uint64_t)in_len + 63ULL) & ~63ULL;
+    if (!invf_plugin_slot_range_ok(0, (uint64_t)in_len) ||
+        !invf_plugin_slot_range_ok(out_off, (uint64_t)out_cap))
+        return -1;
 
     /* Fast zero-copy shared memory path */
     int slot_idx = acquire_slot();
@@ -332,7 +402,8 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
     invf_plugin_req *req = &slot->req;
     memset(req, 0, sizeof(*req));
 
-    req->req_id = __sync_fetch_and_add(&g_req_counter, 1);
+    uint64_t req_id = __sync_fetch_and_add(&g_req_counter, 1);
+    req->req_id = req_id;
     req->msg_type = INVF_MSG_CONTAINER_CMD;
     req->cmd = (uint32_t)cmd;
     req->is_in_memory = 1;
@@ -349,8 +420,9 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
         memcpy(slot->data, in_buf, in_len);
     }
 
-    req->out_buf_offset = (in_len + 63) & ~63ULL;
+    req->out_buf_offset = out_off;
     req->out_buf_cap = out_cap;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 
     slot->state = 1; /* BUSY */
     slot->client_seq++;
@@ -368,12 +440,18 @@ int invfs_plugin_pool_container_cmd_mem(const char *pack_name,
         return -1;
     }
 
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     int status = slot->resp.status;
-    if (status == 0 && out_buf && out_len) {
-        size_t written = (size_t)slot->resp.out_buf_len;
-        if (written > out_cap) written = out_cap;
-        memcpy(out_buf, slot->data + req->out_buf_offset, written);
-        *out_len = written;
+    if (slot->resp.req_id != req_id) {
+        status = -1;
+    } else if (status == 0 && out_buf && out_len) {
+        uint64_t written = slot->resp.out_buf_len;
+        if (written > (uint64_t)out_cap || !invf_plugin_slot_range_ok(out_off, written)) {
+            status = -1;
+        } else {
+            memcpy(out_buf, slot->data + out_off, (size_t)written);
+            *out_len = (size_t)written;
+        }
     }
 
     release_slot(slot_idx);

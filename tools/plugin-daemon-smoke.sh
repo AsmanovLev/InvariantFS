@@ -167,11 +167,13 @@ cc -std=gnu11 -O1 -Wall -Isrc -o "$WORK/client" "$WORK/client.c" \
     build/obj/vol_plugin_client.o -lpthread
 
 # ---- daemon --------------------------------------------------------------
-./bin/invf-plugin-host -n "$WORKERS" > "$WORK/host.log" 2>&1 &
+SOCK="$WORK/pool.sock"
+export INVFS_PLUGIN_SOCK="$SOCK"
+./bin/invf-plugin-host -n "$WORKERS" --sock "$SOCK" > "$WORK/host.log" 2>&1 &
 HOST_PID=$!
 trap 'kill -TERM $HOST_PID 2>/dev/null || true; rm -rf "$WORK"' EXIT
 for _ in $(seq 1 50); do
-    [ -S /tmp/invfs_plugin_pool.sock ] && break
+    [ -S "$SOCK" ] && break
     sleep 0.1
 done
 cat "$WORK/host.log"

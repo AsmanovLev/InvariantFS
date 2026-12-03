@@ -616,12 +616,17 @@ static int parse_super(fs_t *fs)
         fs->desc_size = 32;
     }
     if (!fs->blocks_per_group || !fs->inodes_per_group ||
-        !fs->inodes_count || fs->first_ino > fs->inodes_count ||
+        !fs->inodes_count || fs->inodes_count == UINT32_MAX ||
+        fs->first_ino > fs->inodes_count ||
         fs->first_data_block >= fs->blocks_count ||
         fs->inodes_per_group > fs->block_size * 8 ||
         ((uint64_t)fs->inodes_per_group * fs->inode_size) %
             fs->block_size != 0) {
         note("geometry", fs->blocks_per_group, fs->inodes_per_group);
+        return EX_DECLINE;
+    }
+    if (fs->blocks_count > UINT64_MAX / fs->block_size) {
+        note("fs_bytes overflow", fs->blocks_count, fs->block_size);
         return EX_DECLINE;
     }
     fs->fs_bytes = fs->blocks_count * fs->block_size;
@@ -633,8 +638,8 @@ static int parse_super(fs_t *fs)
                               fs->blocks_per_group - 1) /
                              fs->blocks_per_group);
     if (!fs->ngroups ||
-        (uint64_t)(fs->inodes_count + fs->inodes_per_group - 1) /
-            fs->inodes_per_group > fs->ngroups) {
+        (((uint64_t)fs->inodes_count + (uint64_t)fs->inodes_per_group - 1) /
+            fs->inodes_per_group) > fs->ngroups) {
         note("group count", fs->ngroups, 0);
         return EX_DECLINE;
     }
@@ -717,7 +722,9 @@ static int read_inode(fs_t *fs, uint32_t ino, uint8_t *buf)
 {
     uint64_t it, off;
     uint32_t g, j;
-    uint8_t dbuf[64];
+    uint8_t dbuf[1024];
+    if (fs->desc_size < 32 || fs->desc_size > sizeof(dbuf))
+        return -1;
     g = (ino - 1) / fs->inodes_per_group;
     j = (ino - 1) % fs->inodes_per_group;
     if (fs_read(fs, fs->gdt_off + (uint64_t)g * fs->desc_size,

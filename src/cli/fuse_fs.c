@@ -335,6 +335,17 @@ static int is_temp_path(const char *path)
 
 /* WP59a: files under /.invariantfs/config/ or /.invariantfs/codecpacks/
  * must be anchored so they stay builtin-readable. */
+#define INVFS_FUSE_PATH_MAX 1024
+
+static int fuse_path_too_long(const char *path)
+{
+    const char *p;
+    if (!path) return 1;
+    p = path[0] == '/' ? path + 1 : path;
+    /* -1 leaves room for directory anchor suffix "/" when building ename */
+    return strlen(p) >= INVFS_FUSE_PATH_MAX - 1;
+}
+
 static int is_anchored_path(const char *path)
 {
     if (strncmp(path, "/.invariantfs/config/", 21) == 0)
@@ -362,7 +373,7 @@ static void table_refresh_if_stale_locked(void)
 
 /* ---- file table snapshot ---- */
 typedef struct {
-    char name[256];
+    char name[INVFS_FUSE_PATH_MAX];
     uint64_t inode_id;
     uint64_t size;
     uint64_t ctime;
@@ -932,7 +943,7 @@ static int meta_for_path(const char *path, char *ename, size_t ecapsz,
     }
     /* not a file entry: a directory's anchor record is "name/" */
     {
-        char anchor[300];
+        char anchor[INVFS_FUSE_PATH_MAX];
         int is_dir = 0, grc = -ENOENT;
         pthread_mutex_lock(&g_io_lock);
         is_dir = g_vol ? vol_is_dir(g_vol, name) : 0;
@@ -1022,7 +1033,7 @@ static void fill_stat_from_meta(struct stat *st, const invfs_meta_pub *m,
 static int meta_apply_patch(const char *path, unsigned mask,
                             const invfs_meta_pub *patch)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub cur;
     uint64_t nid;
     int rc = meta_for_path(path, ename, sizeof ename, &cur);
@@ -1300,7 +1311,7 @@ static int perm_check_cred(const struct acreds *c, const char *path,
                            unsigned want)
 {
     invfs_meta_pub m;
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     int is_root = strcmp(path, "/") == 0;
     int mrc;
 
@@ -1380,12 +1391,13 @@ static int perm_check_traversal_cred(const struct acreds *c, const char *path)
     const char *s;
     if (c->bypass) return 0;
     for (s = strchr(p, '/'); s; s = strchr(s + 1, '/')) {
-        char comp[300];
-        char ename[300];
+        char comp[INVFS_FUSE_PATH_MAX];
+        char ename[INVFS_FUSE_PATH_MAX];
         invfs_meta_pub m;
         size_t n = (size_t)(s - p);
         int rc;
-        if (n == 0 || n >= sizeof comp) continue;
+        if (n == 0) continue;
+        if (n >= sizeof comp) return -ENAMETOOLONG;
         memcpy(comp, p, n);
         comp[n] = 0;
         if ((rc = meta_for_path(comp, ename, sizeof ename, &m)) != 1)
@@ -1409,7 +1421,7 @@ static int perm_check_traversal(const char *path)
 static int perm_check_parent_cred(const struct acreds *c, const char *path,
                                   unsigned want)
 {
-    char parent[300];
+    char parent[INVFS_FUSE_PATH_MAX];
     const char *p = path[0] == '/' ? path + 1 : path;
     const char *s = strrchr(p, '/');
     if (c->bypass) return 0;
@@ -1436,7 +1448,7 @@ static int perm_check_parent(const char *path, unsigned want)
 static int perm_check_sticky(const struct acreds *c, const char *path)
 {
     invfs_meta_pub em, pm;
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     const char *p = path[0] == '/' ? path + 1 : path;
     const char *s = strrchr(p, '/');
     int rc;
@@ -1452,7 +1464,7 @@ static int perm_check_sticky(const struct acreds *c, const char *path)
     if (!s) {
         root_meta(&pm);
     } else {
-        char parent[300];
+        char parent[INVFS_FUSE_PATH_MAX];
         size_t n = (size_t)(s - p);
         if (n == 0 || n >= sizeof parent) return -ENAMETOOLONG;
         memcpy(parent, p, n);
@@ -1677,7 +1689,7 @@ static int invf_getattr_traced(const char *path, struct stat *st, struct fuse_fi
         return 0;
     }
     {
-        char ename[300];
+        char ename[INVFS_FUSE_PATH_MAX];
         invfs_meta_pub m;
         uint64_t size = 0, ctime = 0;
         /* symlink targets must NOT be followed here: getattr on the link
@@ -1796,7 +1808,7 @@ static int invf_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
          * carry itself. Any resolution failure falls back to NULL,
          * i.e. exactly today's behaviour (kernel re-stats). */
         {
-            char full[768], ename[300];
+            char full[INVFS_FUSE_PATH_MAX + 256], ename[INVFS_FUSE_PATH_MAX];
             invfs_meta_pub m;
             uint64_t size = 0, ctime = 0, ino = 0;
             struct stat st;
@@ -1848,15 +1860,26 @@ done:
 
 static int fuse_reserved_name(const char *path)
 {
-    if (!vol_name_uses_internal_suffix(path))
-        return 0;
-    fprintf(stderr, "invf: reserved decomposition suffix in '%s'\n", path);
-    return 1;
+    const char *p;
+    if (vol_name_uses_internal_suffix(path)) {
+        fprintf(stderr, "invf: reserved decomposition suffix in '%s'\n", path);
+        return 1;
+    }
+    for (p = path; p && *p; ) {
+        if (*p == '/') p++;
+        if (*p == '\x01') {
+            fprintf(stderr, "invf: reserved internal prefix in '%s'\n", path);
+            return 1;
+        }
+        p = strchr(p, '/');
+    }
+    return 0;
 }
 
 static int invf_mkdir(const char *path, mode_t mode)
 {
     int rc;
+    if (fuse_path_too_long(path)) return -ENAMETOOLONG;
     if (fuse_reserved_name(path)) return -EINVAL;
     struct fuse_context *ctx = fuse_get_context();
     /* inheritance: the parent's default ACL (if any) becomes the child's
@@ -2005,9 +2028,10 @@ static int invf_rmdir(const char *path)
  * The engine session forks the file under a new inode id and commits it
  * (new record, then old retire) at flush/fsync/release. */
 typedef struct wctx {
-    char name[256];
+    char name[INVFS_FUSE_PATH_MAX];
     invfs_wsession *ws;      /* lazily begun on first write/truncate */
     int have_meta;           /* stamp this meta after the commit */
+    uint8_t strip_suid;      /* clear SUID/SGID on unprivileged modify */
     invfs_meta_pub meta;
     /* sub-segment tail: bytes in [tail_lo,tail_hi) of segment tail_seg
      * are staged in tail[] and not yet written to the session */
@@ -2017,10 +2041,22 @@ typedef struct wctx {
 } wctx;
 
 typedef struct tctx {
-    char name[256];
+    char name[INVFS_FUSE_PATH_MAX];
     int have_meta;
     invfs_meta_pub meta;
 } tctx;
+
+static void strip_suid_on_vol_locked(const char *name)
+{
+    invfs_meta_pub cur;
+    uint64_t ino = 0;
+    if (!g_vol || !name || !name[0]) return;
+    if (vol_find_rc(g_vol, name, &ino) == 1 && ino &&
+        vol_get_meta(g_vol, ino, &cur) == 0 && (cur.mode & 06000)) {
+        cur.mode &= (uint16_t)~06000U;
+        vol_apply_meta(g_vol, name, &cur);
+    }
+}
 
 /* Active write sessions, newest first: lets invf_read serve .write data
  * before commit (a clean page the kernel evicted must never come back
@@ -2210,6 +2246,7 @@ static void table_rebuild_locked(void)
 static int invf_open(const char *path, struct fuse_file_info *fi)
 {
     struct acreds c;
+    if (fuse_path_too_long(path)) return -ENAMETOOLONG;
     if (strcmp(path, "/") == 0)
         return -EISDIR;
     {
@@ -2251,9 +2288,11 @@ static int invf_open(const char *path, struct fuse_file_info *fi)
          * O_TRUNC work lives INSIDE this block so that the context is in
          * scope on its refusal path -- see below. */
         {
+            uint8_t open_unpriv = !c.bypass ? 1 : 0;
             wctx *c = (wctx *)calloc(1, sizeof(wctx));
             if (!c) return -ENOMEM;
-            strncpy(c->name, path + 1, 255);
+            snprintf(c->name, sizeof c->name, "%s", path + 1);
+            c->strip_suid = open_unpriv;
             fi->fh = (uint64_t)(uintptr_t)c;
             fi->keep_cache = 1;
             if (fi->flags & O_TRUNC) {
@@ -2326,6 +2365,8 @@ static int invf_open(const char *path, struct fuse_file_info *fi)
                      * above, and handle_acquired() below is not reached. */
                     return -EIO;
                 }
+                if (c->strip_suid && (keep.mode & 06000))
+                    keep.mode &= (uint16_t)~06000U;
                 vol_replace_file(g_vol, path + 1, NULL, 0);
                 vol_apply_meta(g_vol, path + 1, &keep);
                 table_sync_one_locked(path + 1);
@@ -2378,9 +2419,21 @@ static void setattr_trace(const char *what, const char *path, unsigned mode,
             path ? path : "(null)", mode & 07777, have_fi, rc);
 }
 
+static void apply_anchor_if_needed_locked(const char *path)
+{
+    if (!g_vol || !is_anchored_path(path)) return;
+    uint8_t anchor_val = 1;
+    uint64_t ino2 = 0;
+    if (vol_find_rc(g_vol, path + 1, &ino2) == 1 && ino2 &&
+        vol_set_xattr(g_vol, ino2, INVFS_XATTR_ANCHOR,
+                      &anchor_val, sizeof anchor_val) != 0)
+        fprintf(stderr, "invf: anchor set FAILED %s\n", path);
+}
+
 static int invf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
     int temp;
+    if (fuse_path_too_long(path)) return -ENAMETOOLONG;
     if (fuse_reserved_name(path)) return -EINVAL;
     temp = is_temp_path(path);
     wctx *c;
@@ -2486,14 +2539,7 @@ static int invf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
         }
         /* WP59a: pin /.invariantfs/config/ and /.invariantfs/codecpacks/
          * so they stay builtin-readable (never pack-container coded). */
-        if (is_anchored_path(path)) {
-            uint8_t anchor_val = 1;
-            uint64_t ino2 = vol_find(g_vol, path + 1);
-            if (ino2 &&
-                vol_set_xattr(g_vol, ino2, INVFS_XATTR_ANCHOR,
-                              &anchor_val, sizeof anchor_val) != 0)
-                fprintf(stderr, "invf: anchor set FAILED %s\n", path);
-        }
+        apply_anchor_if_needed_locked(path);
         table_sync_one_locked(path + 1);
     }
     pthread_mutex_unlock(&g_io_lock);
@@ -2506,7 +2552,7 @@ static int invf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
      * .release. */
     c = (wctx *)calloc(1, sizeof(wctx));
     if (!c) return -ENOMEM;
-    strncpy(c->name, path + 1, 255);
+    snprintf(c->name, sizeof c->name, "%s", path + 1);
     c->have_meta = 1;
     {
         struct fuse_context *cx = fuse_get_context();
@@ -2557,6 +2603,11 @@ static int invf_write(const char *path, const char *buf, size_t size, off_t offs
         return -EFBIG;
     (void)path;
     if (!c) return -EBADF;
+    if (!c->strip_suid) {
+        struct acreds cr;
+        acreds_get(&cr);
+        if (!cr.bypass) c->strip_suid = 1;
+    }
     /* mt loop: the per-handle state is mutable shared state once the kernel
      * can dispatch two writes of one inode to different worker threads;
      * keep it under the same big lock as everything else */
@@ -3267,9 +3318,13 @@ static int commit_wctx(wctx *c)
             c->meta.gid = cur.gid;
             c->meta.type = cur.type;
         }
+        if (c->strip_suid && (c->meta.mode & 06000))
+            c->meta.mode &= (uint16_t)~06000U;
         c->meta.mtime = invfs_now_packed();
         if (!vol_apply_meta(g_vol, c->name, &c->meta))
             fprintf(stderr, "invf: close stamp FAILED %s (area full?)\n", c->name);
+    } else if (c->strip_suid) {
+        strip_suid_on_vol_locked(c->name);
     }
     vol_mark_pending(g_vol, vol_find(g_vol, c->name));   /* on-demand sweep */
     vol_flush(g_vol);
@@ -3335,6 +3390,8 @@ static int invf_rename(const char *from, const char *to, unsigned int flags)
     struct acreds c;
     if (flags & ~(unsigned int)RENAME_NOREPLACE)
         return -EOPNOTSUPP;   /* RENAME_EXCHANGE / RENAME_WHITEOUT */
+    if (fuse_path_too_long(from) || fuse_path_too_long(to))
+        return -ENAMETOOLONG;
     /* WP135: only `to` introduces a name; `from` must stay usable so a file
      * already on the reserved namespace can be moved OFF it. */
     if (fuse_reserved_name(to)) return -EINVAL;
@@ -3357,7 +3414,7 @@ static int invf_rename(const char *from, const char *to, unsigned int flags)
          * NOT "there is no victim": it is a victim whose sticky bit is
          * unknown, which is the one case the rule below exists for. Take the
          * check; perm_check_sticky refuses on the unreadable row itself. */
-        if (meta_for_path(to, (char[300]){0}, 300, &(invfs_meta_pub){0}) != 0) {
+        if (meta_for_path(to, (char[INVFS_FUSE_PATH_MAX]){0}, INVFS_FUSE_PATH_MAX, &(invfs_meta_pub){0}) != 0) {
             rc = perm_check_sticky(&c, to);
             if (rc) return rc;
         }
@@ -3398,6 +3455,8 @@ static int invf_rename(const char *from, const char *to, unsigned int flags)
         }
         rc = vol_rename(g_vol, from + 1, to + 1);
         if (rc == 0) {
+            if (!was_dir)
+                apply_anchor_if_needed_locked(to);
             /* Flush dirty metadata without forcing synchronous disk barrier (fsync).
              * Full durability is ensured on explicit fsync() or periodic flush. */
             if (vol_flush(g_vol) != 0) {
@@ -3475,7 +3534,7 @@ static int invf_access(const char *path, int mask)
     return perm_check_cred(&c, path, (unsigned)(mask & (R_OK | W_OK | X_OK)));
 }
 
-static int resize_volume_file(const char *name, off_t len)
+static int resize_volume_file_opts(const char *name, off_t len, int strip_suid)
 {
     int rc = 0;
     invfs_wsession *ws = NULL;
@@ -3492,12 +3551,19 @@ static int resize_volume_file(const char *name, off_t len)
     if (rc == 0) rc = vol_write_commit(ws);
     vol_write_abort(ws);
     if (rc == 0) {
+        if (strip_suid)
+            strip_suid_on_vol_locked(name + 1);
         vol_mark_pending(g_vol, vol_find(g_vol, name + 1));
         vol_flush(g_vol);
     }
     table_sync_one_locked(name + 1);
     pthread_mutex_unlock(&g_io_lock);
     return rc == 0 ? 0 : wrc_eno(rc);
+}
+
+static int resize_volume_file(const char *name, off_t len)
+{
+    return resize_volume_file_opts(name, len, 0);
 }
 
 /* libfuse3: one truncate entry point; fi != NULL for ftruncate-style calls
@@ -3510,48 +3576,61 @@ static int invf_truncate(const char *path, off_t len, struct fuse_file_info *fi)
     wctx *c = fi ? (wctx *)(uintptr_t)fi->fh : NULL;
     int rc;
     (void)is_temp_path;
+    (void)resize_volume_file;
     if (!vol_write_enabled(g_vol))
         return -EROFS;
     if (len < 0)
         return -EINVAL;
     if (!c) {
+        struct acreds tc;
+        acreds_get(&tc);
         /* truncate(2) by path: the ftruncate-on-handle route was gated at
          * open; this one needs its own W check */
-        rc = perm_check_traversal(path);
+        rc = perm_check_traversal_cred(&tc, path);
         if (rc) return rc;
-        rc = perm_check(path, W_OK);
+        rc = perm_check_cred(&tc, path, W_OK);
         if (rc) return rc;
-        return resize_volume_file(path, len);
+        return resize_volume_file_opts(path, len, !tc.bypass);
     }
-    /* mt loop: per-handle state mutation, same locking as invf_write */
-    pthread_mutex_lock(&g_io_lock);
-    rc = wctx_ensure_ws_locked(c);
-    if (rc == 0) rc = wctx_flush_tail_locked(c);   /* writes precede the cut */
-    if (rc == 0) rc = vol_write_truncate(c->ws, (uint64_t)len);
-    if (rc == 0) rc = vol_write_commit(c->ws);
-    vol_write_abort(c->ws);
-    c->ws = NULL;
-    dirty_del_locked(c);
-    if (rc == 0) {
-        if (c->have_meta) {
-            c->meta.mtime = invfs_now_packed();
-            /* Same shape, same handling as the close path's stamp (see
-             * :2579-2580): the truncate itself is already committed, so this
-             * is NOT data loss -- what is lost when it fails is the mtime, and
-             * a file whose mtime did not move on a truncate is a metadata lie
-             * an operator can act on wrongly (a restore that trusts mtime, a
-             * sync that skips what it believes unchanged). It was checked on
-             * the close path and discarded here, which is the inconsistency,
-             * not the check. */
-            if (!vol_apply_meta(g_vol, c->name, &c->meta))
-                fprintf(stderr, "invf: truncate stamp FAILED %s (area full?)\n",
-                        c->name);
+    {
+        struct acreds tc;
+        int do_strip;
+        acreds_get(&tc);
+        do_strip = c->strip_suid || !tc.bypass;
+        /* mt loop: per-handle state mutation, same locking as invf_write */
+        pthread_mutex_lock(&g_io_lock);
+        rc = wctx_ensure_ws_locked(c);
+        if (rc == 0) rc = wctx_flush_tail_locked(c);   /* writes precede the cut */
+        if (rc == 0) rc = vol_write_truncate(c->ws, (uint64_t)len);
+        if (rc == 0) rc = vol_write_commit(c->ws);
+        vol_write_abort(c->ws);
+        c->ws = NULL;
+        dirty_del_locked(c);
+        if (rc == 0) {
+            if (c->have_meta) {
+                if (do_strip && (c->meta.mode & 06000))
+                    c->meta.mode &= (uint16_t)~06000U;
+                c->meta.mtime = invfs_now_packed();
+                /* Same shape, same handling as the close path's stamp (see
+                 * :2579-2580): the truncate itself is already committed, so this
+                 * is NOT data loss -- what is lost when it fails is the mtime, and
+                 * a file whose mtime did not move on a truncate is a metadata lie
+                 * an operator can act on wrongly (a restore that trusts mtime, a
+                 * sync that skips what it believes unchanged). It was checked on
+                 * the close path and discarded here, which is the inconsistency,
+                 * not the check. */
+                if (!vol_apply_meta(g_vol, c->name, &c->meta))
+                    fprintf(stderr, "invf: truncate stamp FAILED %s (area full?)\n",
+                            c->name);
+            } else if (do_strip) {
+                strip_suid_on_vol_locked(c->name);
+            }
+            vol_mark_pending(g_vol, vol_find(g_vol, c->name));
+            vol_flush(g_vol);
+            table_sync_one_locked(c->name);
         }
-        vol_mark_pending(g_vol, vol_find(g_vol, c->name));
-        vol_flush(g_vol);
-        table_sync_one_locked(c->name);
+        pthread_mutex_unlock(&g_io_lock);
     }
-    pthread_mutex_unlock(&g_io_lock);
     return rc == 0 ? 0 : wrc_eno(rc);
 }
 
@@ -3561,15 +3640,40 @@ static int invf_utimens(const char *path, const struct timespec tv[2],
 {
     (void)fi;
     invfs_meta_pub patch;
+    struct acreds c;
     int rc = perm_check_traversal(path);
     if (rc) return rc;
     /* the mount root has no record to patch (rsync utimens(".") first);
      * succeed silently instead of a bogus ENOSPC (see invf_chown). */
     if (strcmp(path, "/") == 0) return 0;
+    acreds_get(&c);
+    if (!c.bypass) {
+        char ename[INVFS_FUSE_PATH_MAX];
+        invfs_meta_pub cur;
+        if ((rc = meta_for_path(path, ename, sizeof ename, &cur)) != 1)
+            return rc < 0 ? -EIO : -ENOENT;
+        if (c.uid != cur.uid) {
+            if (tv && !((tv[0].tv_nsec == UTIME_NOW || tv[0].tv_nsec == UTIME_OMIT) &&
+                        (tv[1].tv_nsec == UTIME_NOW || tv[1].tv_nsec == UTIME_OMIT)))
+                return -EPERM;
+            rc = perm_check_cred(&c, path, W_OK);
+            if (rc) return rc;
+        }
+    }
     memset(&patch, 0, sizeof patch);
     /* the kernel hands us nanoseconds here; keep them ([0]=atime, [1]=mtime) */
-    patch.mtime = invfs_time_pack((int64_t)tv[1].tv_sec, (int64_t)tv[1].tv_nsec);
-    patch.atime = invfs_time_pack((int64_t)tv[0].tv_sec, (int64_t)tv[0].tv_nsec);
+    if (!tv) {
+        int64_t now = invfs_now_packed();
+        patch.mtime = now;
+        patch.atime = now;
+    } else {
+        int64_t now = (tv[0].tv_nsec == UTIME_NOW || tv[1].tv_nsec == UTIME_NOW)
+                      ? invfs_now_packed() : 0;
+        patch.atime = (tv[0].tv_nsec == UTIME_NOW) ? now
+                      : invfs_time_pack((int64_t)tv[0].tv_sec, (int64_t)tv[0].tv_nsec);
+        patch.mtime = (tv[1].tv_nsec == UTIME_NOW) ? now
+                      : invfs_time_pack((int64_t)tv[1].tv_sec, (int64_t)tv[1].tv_nsec);
+    }
     return meta_apply_patch(path, MM_TIMES, &patch);
 }
 
@@ -3577,10 +3681,11 @@ static int invf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
     (void)fi;
     invfs_meta_pub patch;
-    char ename[300] = {0};   /* "" until meta_for_path fills it: the session
-                              * update at the end keys on it */
+    char ename[INVFS_FUSE_PATH_MAX] = {0};   /* "" until meta_for_path fills it: the session
+                                              * update at the end keys on it */
     invfs_meta_pub cur;
     struct acreds c;
+    mode_t nmode;
     int rc = perm_check_traversal(path);
     setattr_trace("chmod-in", path, (unsigned)mode, fi != NULL, rc);
     if (rc) { setattr_trace("chmod-out", path, (unsigned)mode, fi != NULL, rc); return rc; }
@@ -3596,6 +3701,10 @@ static int invf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
     acreds_get(&c);
     if (!c.bypass && c.uid != cur.uid)
         return -EPERM;
+    nmode = mode & 07777;
+    if (!c.bypass && cur.type != INVFS_ITYP_DIR &&
+        !acreds_in_group(&c, cur.gid))
+        nmode &= (mode_t)~02000U;
     /* POSIX.1e: fold the new mode into a stored access ACL -- USER_OBJ
      * and OTHER are set from the mode, the group class (MASK if present,
      * else GROUP_OBJ) gets the mode's group bits; a now-trivial ACL is
@@ -3630,7 +3739,7 @@ static int invf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
                 return -EIO;
             }
             if (arc == 0) {
-                int keep = acl_chmod_masq(acl, alen, (unsigned)(mode & 0777)) > 0;
+                int keep = acl_chmod_masq(acl, alen, (unsigned)(nmode & 0777)) > 0;
                 int wrc = keep
                     ? vol_set_xattr(g_vol, ino, XATTR_ACL_ACCESS, acl, alen)
                     : vol_remove_xattr(g_vol, ino, XATTR_ACL_ACCESS);
@@ -3685,7 +3794,7 @@ static int invf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
     }
     pthread_mutex_unlock(&g_io_lock);
     memset(&patch, 0, sizeof patch);
-    patch.mode = mode & 07777;
+    patch.mode = (uint16_t)nmode;
     {
         int prc = meta_apply_patch(path, MM_MODE, &patch);
         /* A chmod DURING an open write session has to reach that session's meta
@@ -3708,11 +3817,11 @@ static int invf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
             pthread_mutex_lock(&g_io_lock);
             wctx *w = dirty_find_locked(ename);
             if (w) {
-                w->meta.mode = mode & 07777;
+                w->meta.mode = (uint16_t)nmode;
                 w->have_meta = 1;
             }
             setattr_trace(w ? "chmod-session-updated" : "chmod-session-none",
-                          ename, (unsigned)mode, 0, prc);
+                          ename, (unsigned)nmode, 0, prc);
             pthread_mutex_unlock(&g_io_lock);
         }
         return prc;
@@ -3723,7 +3832,7 @@ static int invf_chown(const char *path, uid_t uid, gid_t gid,
                       struct fuse_file_info *fi)
 {
     (void)fi;
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub cur;
     struct acreds c;
     /* rsync/tar chgrp the MOUNT ROOT ("/") as their first op; the root has
@@ -3752,6 +3861,11 @@ static int invf_chown(const char *path, uid_t uid, gid_t gid,
             (c.uid != cur.uid || !acreds_in_group(&c, gid)))
             return -EPERM;
     }
+    if (cur.type != INVFS_ITYP_DIR &&
+        ((uid != (uid_t)-1 && uid != cur.uid) ||
+         (gid != (gid_t)-1 && gid != cur.gid))) {
+        cur.mode &= (uint16_t)~06000U;
+    }
     if (uid != (uid_t)-1) cur.uid = uid;
     if (gid != (gid_t)-1) cur.gid = gid;
     {
@@ -3764,6 +3878,7 @@ static int invf_symlink(const char *target, const char *linkpath)
 {
     uint64_t nid;
     int rc;
+    if (fuse_path_too_long(linkpath)) return -ENAMETOOLONG;
     if (fuse_reserved_name(linkpath)) return -EINVAL;
     if (!vol_write_enabled(g_vol))
         return -EROFS;
@@ -3800,7 +3915,7 @@ static int invf_symlink(const char *target, const char *linkpath)
 
 static int invf_readlink(const char *path, char *buf, size_t size)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub m;
     int rc = perm_check_traversal(path);
     if (rc) return rc;
@@ -3818,6 +3933,7 @@ static int invf_link(const char *from, const char *dest)
 {
     int rc;
     struct acreds c;
+    if (fuse_path_too_long(dest)) return -ENAMETOOLONG;
     if (fuse_reserved_name(dest)) return -EINVAL;
     if (!vol_write_enabled(g_vol))
         return -EROFS;
@@ -3853,6 +3969,7 @@ static int invf_link(const char *from, const char *dest)
                 }
             }
         }
+        apply_anchor_if_needed_locked(dest);
         table_sync_one_locked(dest + 1);
         table_sync_one_locked(from + 1);
     }
@@ -3875,6 +3992,7 @@ static int invf_mknod(const char *path, mode_t mode, dev_t rdev)
     size_t aalen = 0, dlen = 0;
     mode_t cmode = mode & 07777;
     int rc;
+    if (fuse_path_too_long(path)) return -ENAMETOOLONG;
     if (fuse_reserved_name(path)) return -EINVAL;
     if (!vol_write_enabled(g_vol))
         return -EROFS;
@@ -3923,10 +4041,36 @@ static int invf_mknod(const char *path, mode_t mode, dev_t rdev)
 }
 
 /* ---- xattrs (stored in the INO2 ext TLVs) ---- */
+static int xattr_perm_check(const char *path, const char *name,
+                            const invfs_meta_pub *m, int write_op)
+{
+    struct acreds c;
+    acreds_get(&c);
+    if (c.bypass) return 0;
+    if (strcmp(name, XATTR_ACL_ACCESS) == 0 ||
+        strcmp(name, XATTR_ACL_DEFAULT) == 0) {
+        if (!write_op) return 0;
+        return c.uid == m->uid ? 0 : -EPERM;
+    }
+    if (strncmp(name, "trusted.", 8) == 0)
+        return -EPERM;
+    if (write_op && (strncmp(name, "security.", 9) == 0 ||
+                     strncmp(name, "system.", 7) == 0))
+        return -EPERM;
+    if (strncmp(name, "user.", 5) == 0) {
+        if (m->type != INVFS_ITYP_REG && m->type != INVFS_ITYP_DIR)
+            return -EPERM;
+        return perm_check_cred(&c, path, write_op ? (unsigned)W_OK : (unsigned)R_OK);
+    }
+    if (!write_op)
+        return 0;
+    return perm_check_cred(&c, path, W_OK);
+}
+
 static int invf_getxattr(const char *path, const char *name, char *value,
                          size_t size)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub m;
     uint64_t ino;
     int rc;
@@ -4050,6 +4194,8 @@ static int invf_getxattr(const char *path, const char *name, char *value,
     }
     if ((rc = meta_for_path(path, ename, sizeof ename, &m)) != 1)
         return rc < 0 ? -EIO : -ENOENT;
+    rc = xattr_perm_check(path, name, &m, 0);
+    if (rc) return rc;
     pthread_mutex_lock(&g_io_lock);
     if (!g_vol) { pthread_mutex_unlock(&g_io_lock); return -EIO; }
     ino = vol_find(g_vol, ename);
@@ -4095,7 +4241,7 @@ static int invf_getxattr(const char *path, const char *name, char *value,
 static int invf_setxattr(const char *path, const char *name,
                          const char *value, size_t size, int flags)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub m;
     uint64_t ino;
     int rc;
@@ -4103,6 +4249,9 @@ static int invf_setxattr(const char *path, const char *name,
      *   setxattr user.invfs.sweep = "1"  -> trigger a manual sweep pass
      * (same as kill -USR1; kept so scripts need no signal access) */
     if (strcmp(path, "/") == 0 && strcmp(name, "user.invfs.sweep") == 0) {
+        struct acreds c;
+        acreds_get(&c);
+        if (!c.bypass) return -EPERM;
         if (!vol_write_enabled(g_vol)) return -EROFS;
         g_sweep_now = 1;
         fprintf(stderr, "[sweep] triggered via xattr\n");
@@ -4120,6 +4269,8 @@ static int invf_setxattr(const char *path, const char *name,
      * owner of this ACL?" into "is the caller root?". */
     if ((rc = meta_for_path(path, ename, sizeof ename, &m)) != 1)
         return rc < 0 ? -EIO : -ENOENT;
+    rc = xattr_perm_check(path, name, &m, 1);
+    if (rc) return rc;
     /* ACL xattrs are security state: only the owner (or the bypass
      * admin) may set them, the blob must be a well-formed version-2
      * posix_acl blob, and a default ACL only makes sense on a dir.
@@ -4128,10 +4279,6 @@ static int invf_setxattr(const char *path, const char *name,
      * so the daemon owns the rule.) */
     if (strcmp(name, XATTR_ACL_ACCESS) == 0 ||
         strcmp(name, XATTR_ACL_DEFAULT) == 0) {
-        struct acreds c;
-        acreds_get(&c);
-        if (!c.bypass && c.uid != m.uid)
-            return -EPERM;
         if (!acl_blob_valid((const uint8_t *)value, size))
             return -EINVAL;
         if (strcmp(name, XATTR_ACL_DEFAULT) == 0 && m.type != INVFS_ITYP_DIR)
@@ -4162,7 +4309,7 @@ static int invf_setxattr(const char *path, const char *name,
 
 static int invf_listxattr(const char *path, char *list, size_t size)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub m;
     uint64_t ino;
     int rc;
@@ -4189,7 +4336,7 @@ static int invf_listxattr(const char *path, char *list, size_t size)
 
 static int invf_removexattr(const char *path, const char *name)
 {
-    char ename[300];
+    char ename[INVFS_FUSE_PATH_MAX];
     invfs_meta_pub m;
     uint64_t ino;
     int rc;
@@ -4201,14 +4348,8 @@ static int invf_removexattr(const char *path, const char *name)
     }
     if ((rc = meta_for_path(path, ename, sizeof ename, &m)) != 1)
         return rc < 0 ? -EIO : -ENOENT;   /* same "answered as root" trap as setxattr */
-    /* removing an ACL is the same privilege as setting one */
-    if (strcmp(name, XATTR_ACL_ACCESS) == 0 ||
-        strcmp(name, XATTR_ACL_DEFAULT) == 0) {
-        struct acreds c;
-        acreds_get(&c);
-        if (!c.bypass && c.uid != m.uid)
-            return -EPERM;
-    }
+    rc = xattr_perm_check(path, name, &m, 1);
+    if (rc) return rc;
     pthread_mutex_lock(&g_io_lock);
     if (!g_vol) { pthread_mutex_unlock(&g_io_lock); return -EIO; }
     ino = vol_find(g_vol, ename);
@@ -4514,24 +4655,25 @@ int main(int argc, char *argv[])
             fg = 1;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             /* join multiple -o into one comma list for fuse_main */
+            i++;
             if (!opts)
-                opts = argv[++i];
+                opts = argv[i];
             else {
-                static char obuf[1024];
-                size_t need = strlen(opts) + strlen(argv[i]) + 2;
-                i++;
-                if (need > sizeof obuf) {
-                    /* fuse_main would silently lose the tail options */
-                    static char *obuf_big;
-                    obuf_big = (char *)realloc(obuf_big, need);
-                    if (obuf_big) {
-                        snprintf(obuf_big, need, "%s,%s", opts, argv[i]);
-                        opts = obuf_big;
-                    }
-                } else {
-                    snprintf(obuf, sizeof obuf, "%s,%s", opts, argv[i]);
-                    opts = obuf;
+                static char *obuf_big = NULL;
+                size_t l1 = strlen(opts);
+                size_t l2 = strlen(argv[i]);
+                size_t need = l1 + l2 + 2;
+                char *nbuf = (char *)malloc(need);
+                if (!nbuf) {
+                    fprintf(stderr, "invf: out of memory parsing -o\n");
+                    return 2;
                 }
+                memcpy(nbuf, opts, l1);
+                nbuf[l1] = ',';
+                memcpy(nbuf + l1 + 1, argv[i], l2 + 1);
+                free(obuf_big);
+                obuf_big = nbuf;
+                opts = nbuf;
             }
         }
         else if (!img) img = argv[i];
@@ -4547,11 +4689,21 @@ int main(int argc, char *argv[])
     uint64_t arc_limit = 0, dec_mem_limit = 0;
     int have_arc = 0, have_dec = 0, have_allow_other = 0;
     if (opts) {
-        static char fbuf[1024];
-        char tmp[1024];
+        size_t olen = strlen(opts);
+        static char *fbuf = NULL;
+        char *tmp = (char *)malloc(olen + 1);
         char *save = NULL, *tok;
         size_t fl = 0;
-        snprintf(tmp, sizeof tmp, "%s", opts);
+        free(fbuf);
+        fbuf = (char *)malloc(olen + 2);
+        if (!tmp || !fbuf) {
+            free(tmp);
+            free(fbuf);
+            fbuf = NULL;
+            fprintf(stderr, "invf: out of memory parsing options\n");
+            return 2;
+        }
+        memcpy(tmp, opts, olen + 1);
         for (tok = strtok_r(tmp, ",", &save); tok;
              tok = strtok_r(NULL, ",", &save)) {
             if (strcmp(tok, "allow_other") == 0) have_allow_other = 1;
@@ -4644,13 +4796,14 @@ int main(int argc, char *argv[])
                 invfs_inproc_set_allow(tok + 24);
             } else {
                 size_t tl = strlen(tok);
-                if (fl + tl + 2 < sizeof fbuf) {
+                if (fl + tl + 2 <= olen + 2) {
                     if (fl) fbuf[fl++] = ',';
                     memcpy(fbuf + fl, tok, tl + 1);
                     fl += tl;
                 }
             }
         }
+        free(tmp);
         opts = fl ? fbuf : NULL;
     }
 

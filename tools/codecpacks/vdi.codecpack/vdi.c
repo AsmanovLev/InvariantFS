@@ -331,24 +331,35 @@ static int vdi_parse(const char *path, vdi_img *v)
  * (= by file offset, since extent = offData + slot*cbBlock). NULL when
  * n_alloc == 0 (a zero-length walk) or on allocation failure.
  */
+typedef struct {
+    uint32_t slot;
+    uint32_t idx;
+} vdi_slot_idx;
+
+static int cmp_vdi_slot_idx(const void *a, const void *b)
+{
+    const vdi_slot_idx *x = (const vdi_slot_idx *)a;
+    const vdi_slot_idx *y = (const vdi_slot_idx *)b;
+    if (x->slot < y->slot) return -1;
+    if (x->slot > y->slot) return 1;
+    return (x->idx < y->idx) ? -1 : (x->idx > y->idx);
+}
+
 static uint32_t *vdi_file_order(const vdi_img *v)
 {
     uint32_t *order, i;
+    vdi_slot_idx *tmp;
     if (!v->n_alloc) return NULL;
     order = (uint32_t *)malloc(v->n_alloc * sizeof *order);
-    if (!order) return NULL;
-    for (i = 0; i < v->n_alloc; i++) order[i] = i;
-    /* insertion sort is plenty: allocation-order slots are near-sorted in
-     * practice, and n_alloc is bounded by the map cap (~131k) */
-    for (i = 1; i < v->n_alloc; i++) {
-        uint32_t t = order[i];
-        uint32_t j = i;
-        while (j > 0 && v->alloc[order[j - 1]].slot > v->alloc[t].slot) {
-            order[j] = order[j - 1];
-            j--;
-        }
-        order[j] = t;
+    tmp = (vdi_slot_idx *)malloc(v->n_alloc * sizeof *tmp);
+    if (!order || !tmp) { free(order); free(tmp); return NULL; }
+    for (i = 0; i < v->n_alloc; i++) {
+        tmp[i].slot = v->alloc[i].slot;
+        tmp[i].idx = i;
     }
+    qsort(tmp, v->n_alloc, sizeof *tmp, cmp_vdi_slot_idx);
+    for (i = 0; i < v->n_alloc; i++) order[i] = tmp[i].idx;
+    free(tmp);
     return order;
 }
 

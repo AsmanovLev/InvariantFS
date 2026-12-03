@@ -4637,7 +4637,11 @@ static int recipe_base_blob(invfs_volume *v,
         if (desc.magic == INVFS_RECIPE_MAGIC_RMC1) {
             uint32_t total_len = desc.total_len;
             uint16_t n_chunks = desc.n_chunks;
+            uint32_t expected_chunks;
             if (total_len == 0 || total_len > INVFS_RECIPE_STREAM_MAX)
+                goto out;
+            expected_chunks = (total_len + INVFS_RECIPE_CHUNK_DATA - 1) / INVFS_RECIPE_CHUNK_DATA;
+            if ((uint32_t)n_chunks != expected_chunks)
                 goto out;
             blob = (uint8_t *)malloc(total_len);
             if (!blob)
@@ -4647,6 +4651,11 @@ static int recipe_base_blob(invfs_volume *v,
                 bt_val cval;
                 int cfound = 0;
                 size_t off = (size_t)i * INVFS_RECIPE_CHUNK_DATA;
+                if (off >= total_len) {
+                    free(blob);
+                    blob = NULL;
+                    goto out;
+                }
                 size_t exp_len = (total_len - off > INVFS_RECIPE_CHUNK_DATA)
                                ? INVFS_RECIPE_CHUNK_DATA
                                : (total_len - off);

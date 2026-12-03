@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #ifndef _WIN32
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 #endif
 #include <unistd.h>
@@ -471,6 +473,13 @@ static int pack_parse_lines(FILE *f, struct pack_manifest *m)
         char *s = line, *eq, *val;
         size_t len = strlen(s);
 
+        if (len == sizeof line - 1 && s[len - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n')
+                ;
+            return 0; /* reject truncated >1023-byte line instead of splitting into fake directives */
+        }
+
         while (len && (s[len-1] == '\n' || s[len-1] == '\r' ||
                        s[len-1] == ' '  || s[len-1] == '\t'))
             s[--len] = '\0';
@@ -774,14 +783,24 @@ static int tool_self_describes(const char *tool)
      * unsanitised environment (AUDIT WP210-NEW-2). Under noautopack the
      * tool is reported absent without executing anything; PACKONLY
      * entries then defer instead of admitting. */
-    if (invfs_no_autopack())
+    if (invfs_no_autopack() || !tool || !tool[0])
         return 0;
     if (pipe(pfd) != 0) return 0;
     pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return 0; }
     if (pid == 0) {
+        extern char **environ;
         char *argv[3];
+        char path_buf[4096];
+        const char *orig_path = getenv("PATH");
+        char *clean_env[3];
         int devnull = open("/dev/null", O_RDWR);
+
+        snprintf(path_buf, sizeof path_buf, "PATH=%s",
+                 (orig_path && orig_path[0]) ? orig_path : "/usr/bin:/bin");
+        clean_env[0] = path_buf;
+        clean_env[1] = (char *)"LC_ALL=C";
+        clean_env[2] = NULL;
 
         argv[0] = (char *)tool;
         argv[1] = (char *)"--invfs-manifest";
@@ -789,10 +808,23 @@ static int tool_self_describes(const char *tool)
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
             dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
         }
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[0]);
         close(pfd[1]);
+        for (int fd = 3; fd < 1024; fd++)
+            close(fd);
+#ifdef PR_SET_NO_NEW_PRIVS
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+#endif
+        {
+            struct rlimit rl_core = { 0, 0 };
+            struct rlimit rl_as = { 256ULL << 20, 256ULL << 20 };
+            setrlimit(RLIMIT_CORE, &rl_core);
+            setrlimit(RLIMIT_AS, &rl_as);
+        }
+        environ = clean_env;
         execvp(argv[0], argv);
         _exit(127);
     }

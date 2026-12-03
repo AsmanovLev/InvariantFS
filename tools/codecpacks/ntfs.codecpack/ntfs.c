@@ -318,8 +318,8 @@ static int runlist_parse(const uint8_t *buf, size_t off, size_t end,
         for (i = 0; i < olen; i++)
             dlcn |= (int64_t)((uint64_t)buf[pos + i] << (8 * i));
         pos += olen;
-        if (olen && (buf[pos - 1] & 0x80))       /* sign-extend */
-            dlcn -= (int64_t)1 << (8 * olen);
+        if (olen > 0 && olen < 8 && (buf[pos - 1] & 0x80)) /* sign-extend */
+            dlcn -= (int64_t)(1ULL << (8 * olen));
         if (!rlen) goto fail;
         if (olen == 0) {
             /* sparse hole: the delta is absent (=0), the accumulator
