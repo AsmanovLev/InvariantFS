@@ -120,6 +120,14 @@ TTL кэша атрибутов/записей (по умолчанию 1.0;
 .B INVFS_ARC_BYTES , INVFS_DEC_MEM_LIMIT
 Запасные переменные для опций монтирования
 .BR \-o " arc_limit" / dec_mem_limit.
+.TP
+.B INVFS_PLUGIN_SOCK , INVFS_PLUGIN_SHM
+Переопределяют путь управляющего Unix-сокета пула воркеров (по умолчанию
+.I $XDG_RUNTIME_DIR/invfs/plugin_pool.sock
+или
+.IR /tmp/invfs\-plugin\-<uid>/plugin_pool.sock )
+и имя объекта разделяемой памяти POSIX (по умолчанию
+.IR /invfs_plugin_pool_<uid> ).
 .SH ИНТЕРФЕЙС УПРАВЛЕНИЯ
 Корень точки монтирования содержит пространство имён управления:
 .PP

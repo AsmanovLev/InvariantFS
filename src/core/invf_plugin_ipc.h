@@ -196,7 +196,7 @@ static inline int invf_plugin_default_shm_name(char *out, size_t cap)
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
-#ifdef __USE_GNU
+#if (defined(_GNU_SOURCE) || defined(__USE_GNU)) && defined(SO_PEERCRED)
 static inline int invf_plugin_check_peercred(int sock)
 {
     struct ucred cred;

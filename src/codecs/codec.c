@@ -792,15 +792,23 @@ static int tool_self_describes(const char *tool)
         extern char **environ;
         char *argv[3];
         char path_buf[4096];
+        char sent_buf[4096];
         const char *orig_path = getenv("PATH");
-        char *clean_env[3];
+        const char *sent = getenv("INVFS_NOAUTOPACK_SENT");
+        char *clean_env[4];
+        size_t ei = 0;
         int devnull = open("/dev/null", O_RDWR);
 
         snprintf(path_buf, sizeof path_buf, "PATH=%s",
                  (orig_path && orig_path[0]) ? orig_path : "/usr/bin:/bin");
-        clean_env[0] = path_buf;
-        clean_env[1] = (char *)"LC_ALL=C";
-        clean_env[2] = NULL;
+        clean_env[ei++] = path_buf;
+        clean_env[ei++] = (char *)"LC_ALL=C";
+        if (sent && sent[0] &&
+            snprintf(sent_buf, sizeof sent_buf, "INVFS_NOAUTOPACK_SENT=%s",
+                     sent) < (int)sizeof sent_buf) {
+            clean_env[ei++] = sent_buf;
+        }
+        clean_env[ei] = NULL;
 
         argv[0] = (char *)tool;
         argv[1] = (char *)"--invfs-manifest";
