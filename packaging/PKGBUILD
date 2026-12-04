@@ -17,8 +17,8 @@
 # `make release-sums` prints the line (and the release.yml repin job
 # writes it back automatically after publish):
 pkgname=invfs
-pkgver=0.7.0rc8
-_releasever=0.7.0-rc8
+pkgver=0.7.0rc9
+_releasever=0.7.0-rc9
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
 arch=('x86_64' 'aarch64')

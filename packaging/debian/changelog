@@ -1,3 +1,9 @@
+invfs (0.7.0-rc9-1) unstable; urgency=medium
+
+  * Release v0.7.0-rc9
+
+  -- InvariantFS Developers <invfs@localhost>  Sat, 05 Dec 2026 03:49:45 +0700
+
 invfs (0.7.0-rc8-1) unstable; urgency=medium
 
   * Release v0.7.0-rc8

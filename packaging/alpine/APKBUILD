@@ -13,7 +13,7 @@
 #   abuild -r
 #
 pkgname=invfs
-_releasever=${INVFS_APK_VERSION:-0.7.0-rc8}
+_releasever=${INVFS_APK_VERSION:-0.7.0-rc9}
 pkgver=${_releasever/-rc/_rc}
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
