@@ -249,6 +249,8 @@ uint64_t vol_delta_count(const invfs_volume *v);
 /* records indexed / segments in the chain / payload bytes appended. */
 void vol_delta_stats(const invfs_volume *v, uint64_t *records,
                      uint64_t *segments, uint64_t *bytes);
+/* Heap bytes held by the coalescing delta index (slots, keys, ins_log). */
+size_t vol_delta_mem_bytes(const invfs_volume *v, size_t *entries_out);
 
 /* ---- WP-M16: delta truncation for save-point rollback ----------------- */
 

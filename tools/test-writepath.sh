@@ -31,7 +31,7 @@
 #   fsynced region must survive, fsck must be clean.
 #
 #   Leg E (PB7 interplay): two identical files swept (dedupe shares
-#   every segment), a ranged rewrite of ONE of them must leave the other
+#   every segment), a ranged rewrite of ONE of them must leave the othe
 #   bit-exact (shared-block retire guard) and fsck clean.
 #
 #   Leg F (gpg): real gpg --detach-sign + gpg --verify with both the
@@ -147,18 +147,40 @@ rss_kb() { awk '/VmRSS/{print $2}' "/proc/$1/status"; }
 
 echo "== [A] streaming: 300MB via dd bs=1M, daemon RSS bounded, bit-exact =="
 $B/invf-mkfs "$IMG1" 0.5 >/dev/null
-mnt_up "$IMG1"
+TRACE_LOG="$WORK/memtrace.log"
+if [ -n "${INVFS_MEM_TRACE:-}" ] && [ "$INVFS_MEM_TRACE" != 0 ]; then
+    rm -f "$TRACE_LOG"
+    INVFS_MEM_TRACE="$TRACE_LOG" mnt_up "$IMG1"
+    for _ in $(seq 1 50); do
+        grep -q '^\[mem-trace\] after-file-table ' "$TRACE_LOG" 2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q '^\[mem-trace\] after-file-table .*meta-idx=' "$TRACE_LOG" \
+        || fail "memory trace did not report the startup baseline with meta-idx"
+else
+    mnt_up "$IMG1"
+fi
 head -c 314572800 /dev/urandom > "$WORK/ref/big.bin"   # 300 MB
 PID=$(pgrep -f "invf-fuse $IMG1" | head -1)
 R0=$(rss_kb $PID)
 dd if="$WORK/ref/big.bin" of="$MNT/big.bin" bs=1M 2>"$WORK/dd.log"
 sync
 R1=$(rss_kb $PID)
+if [ -n "${INVFS_MEM_TRACE:-}" ] && [ "$INVFS_MEM_TRACE" != 0 ]; then
+    kill -USR2 "$PID"
+    for _ in $(seq 1 50); do
+        grep -q '^\[mem-trace\] sigusr2 ' "$TRACE_LOG" 2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q '^\[mem-trace\] sigusr2 .*meta-idx=' "$TRACE_LOG" \
+        || fail "memory trace did not respond to SIGUSR2"
+    cat "$TRACE_LOG"
+fi
 echo "  daemon RSS ${R0}kB -> ${R1}kB while streaming 300MB"
 # the pre-WP4b whole-file buffer would have added ~300MB here; anything
-# under 64MB of growth proves there is no per-handle file buffer
+# under 64MB of growth proves there is no per-handle file buffe
 #
-# NOT ASSERTED UNDER A SANITIZER, by name and with the reason: ThreadSanitizer
+# NOT ASSERTED UNDER A SANITIZER, by name and with the reason: ThreadSanitize
 # keeps shadow memory and per-thread metadata in the same RSS, so the daemon grew
 # 65MB on a 300MB stream and the assertion failed while nothing had leaked (run
 # 45728625737). Measuring a memory bound through a sanitizer measures the

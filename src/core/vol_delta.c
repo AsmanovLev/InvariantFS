@@ -2535,6 +2535,28 @@ void vol_delta_stats(const invfs_volume *v, uint64_t *records,
     if (bytes)    *bytes    = v ? v->delta_bytes    : 0;
 }
 
+size_t vol_delta_mem_bytes(const invfs_volume *v, size_t *entries_out)
+{
+    size_t bytes = 0, entries = 0, i;
+    if (entries_out) *entries_out = 0;
+    if (!v) return 0;
+    pthread_mutex_lock(&g_delta_lock);
+    if (v->delta_index) {
+        const struct delta_index *di = v->delta_index;
+        bytes += sizeof(*di);
+        bytes += di->cap * sizeof(*di->slot);
+        bytes += di->ins_cap * sizeof(*di->ins_log);
+        entries = di->used;
+        for (i = 0; i < di->cap; i++) {
+            if (di->slot[i].key)
+                bytes += (size_t)di->slot[i].klen;
+        }
+    }
+    pthread_mutex_unlock(&g_delta_lock);
+    if (entries_out) *entries_out = entries;
+    return bytes;
+}
+
 /* ------------------------------------------------------------------ */
 /* 5. mount replay + truncation                                        */
 /* ------------------------------------------------------------------ */

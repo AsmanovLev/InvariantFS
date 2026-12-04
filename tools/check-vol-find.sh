@@ -62,17 +62,17 @@ src/cli/crc32c_test.c:364:ACTS  # LEG 4: a miss FAILS the test. Whether the name
 src/cli/crc32c_test.c:368:ACTS  # LEG 4: the diagnostic that names the name whose lookup missed. Reached only after :364 has already failed, so it reports rather than decides.
 src/cli/crc32c_test.c:413:ACTS  # LEG 5: as :364, on the cross-machine reopen, where a miss is the reported symptom.
 src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
-src/cli/fuse_fs.c:1841:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
-src/cli/fuse_fs.c:2153:SKIP
-src/cli/fuse_fs.c:3275:SKIP   # close stamp: re-read the row so a chmod during the open survives it
-src/cli/fuse_fs.c:3290:SKIP
-src/cli/fuse_fs.c:3530:SKIP
-src/cli/fuse_fs.c:3602:SKIP
-src/cli/fuse_fs.c:3939:SKIP
-src/cli/fuse_fs.c:4175:SKIP
-src/cli/fuse_fs.c:4263:SKIP
-src/cli/fuse_fs.c:4298:SKIP
-src/cli/fuse_fs.c:4329:SKIP
+src/cli/fuse_fs.c:1904:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
+src/cli/fuse_fs.c:2216:SKIP
+src/cli/fuse_fs.c:3364:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3379:SKIP
+src/cli/fuse_fs.c:3619:SKIP
+src/cli/fuse_fs.c:3691:SKIP
+src/cli/fuse_fs.c:4028:SKIP
+src/cli/fuse_fs.c:4264:SKIP
+src/cli/fuse_fs.c:4352:SKIP
+src/cli/fuse_fs.c:4387:SKIP
+src/cli/fuse_fs.c:4418:SKIP
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP
@@ -121,22 +121,22 @@ src/core/vol_cpack.c:405:ACTS   # mat_copy_one: a missing pack member declines t
 src/core/vol_cpack.c:2809:SKIP   # leaf list: absent means the historical per-inode layout, not a failure (cpack_leaf_parse returns 0)
 src/core/vol_cpack.c:3494:SKIP   # member read: a miss aborts the slice
 src/core/vol_cpack.c:3710:SKIP   # guard layout probe: '<name>!mbrblob' absent means the per-inode form, so the guard reads members as inodes
-src/core/vol_cpack.c:3966:SKIP   # map load: miss declines the load
-src/core/vol_cpack.c:3967:SKIP   # map load: miss declines the load
-src/core/vol_cpack.c:4015:SKIP   # map load: the payload-sibling probe moved ABOVE the validate (a kind-4 entry bounds itself against the sibling's length), and an absent blob still means per-member inodes, moff stays NULL
-src/core/vol_cpack.c:4135:SKIP   # map-gen probe: miss means no map (gen 0)
-src/core/vol_cpack.c:4136:SKIP   # map-gen probe: unreadable map degrades to gen 0
-src/core/vol_cpack.c:4733:SKIP   # leftover-sibling check: absent means nothing to purge (moved below the pin copy: the streamed read must not race the purge it precedes)
-src/core/vol_cpack.c:5622:SKIP   # member sniff: miss skips the member
-src/core/vol_cpack.c:5732:SKIP   # re-decompose identity guard: mismatch declines
-src/core/vol_cpack.c:5747:SKIP   # nested purge probe: absent/unreadable skips the purge
-src/core/vol_cpack.c:5748:SKIP   # nested purge probe: same lookup for the read
-src/core/vol_cpack.c:5752:SKIP   # nested purge per member: absent means nothing to purge
-src/core/vol_cpack.c:5773:SKIP   # size pre-scan: miss fails the read, skips the total
-src/core/vol_cpack.c:5831:ACTS   # member table: miss aborts with error
-src/core/vol_cpack.c:5859:SKIP   # rebuild layout probe: absent blob means per-member inodes
-src/core/vol_cpack.c:5902:ACTS   # member rebuild: miss aborts with error
-src/core/vol_cpack.c:5403:SKIP   # member commit (streamed): the member inode is looked up after vol_write_commit(), which does not hand its id back, so a miss means the commit failed and the container is abandoned
+src/core/vol_cpack.c:3985:SKIP   # map load: miss declines the load
+src/core/vol_cpack.c:3986:SKIP   # map load: miss declines the load
+src/core/vol_cpack.c:4034:SKIP   # map load: the payload-sibling probe moved ABOVE the validate (a kind-4 entry bounds itself against the sibling's length), and an absent blob still means per-member inodes, moff stays NULL
+src/core/vol_cpack.c:4154:SKIP   # map-gen probe: miss means no map (gen 0)
+src/core/vol_cpack.c:4155:SKIP   # map-gen probe: unreadable map degrades to gen 0
+src/core/vol_cpack.c:4752:SKIP   # leftover-sibling check: absent means nothing to purge (moved below the pin copy: the streamed read must not race the purge it precedes)
+src/core/vol_cpack.c:5641:SKIP   # member sniff: miss skips the member
+src/core/vol_cpack.c:5751:SKIP   # re-decompose identity guard: mismatch declines
+src/core/vol_cpack.c:5766:SKIP   # nested purge probe: absent/unreadable skips the purge
+src/core/vol_cpack.c:5767:SKIP   # nested purge probe: same lookup for the read
+src/core/vol_cpack.c:5771:SKIP   # nested purge per member: absent means nothing to purge
+src/core/vol_cpack.c:5792:SKIP   # size pre-scan: miss fails the read, skips the total
+src/core/vol_cpack.c:5850:ACTS   # member table: miss aborts with error
+src/core/vol_cpack.c:5878:SKIP   # rebuild layout probe: absent blob means per-member inodes
+src/core/vol_cpack.c:5921:ACTS   # member rebuild: miss aborts with error
+src/core/vol_cpack.c:5422:SKIP   # member commit (streamed): the member inode is looked up after vol_write_commit(), which does not hand its id back, so a miss means the commit failed and the container is abandoned
 src/core/vol_exer.c:267:ACTS
 src/core/vol_heat.c:687:SKIP
 src/core/vol_png.c:1247:SKIP

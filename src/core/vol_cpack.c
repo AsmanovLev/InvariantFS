@@ -3859,6 +3859,25 @@ void cpack_map_cache_reset(invfs_volume *v)
     pthread_mutex_unlock(&v->cpacks_mu);
 }
 
+size_t cpack_map_cache_mem_bytes(invfs_volume *v)
+{
+    size_t bytes = 0, i;
+    if (!v) return 0;
+    pthread_mutex_lock(&v->cpacks_mu);
+    bytes += v->maps_cap * sizeof(*v->maps);
+    for (i = 0; i < v->maps_n; i++) {
+        const struct cpack_map_cache *m = v->maps[i];
+        if (!m) continue;
+        bytes += sizeof(*m);
+        if (m->name) bytes += strlen(m->name) + 1;
+        bytes += m->n_ents * sizeof(*m->ents);
+        bytes += m->nmem * (sizeof(*m->mem) + (m->moff ? sizeof(*m->moff) : 0));
+        bytes += m->recipe_len;
+    }
+    pthread_mutex_unlock(&v->cpacks_mu);
+    return bytes;
+}
+
 
 /* Retiring `name` kills the map cached for it, and retiring a "name!..."
  * sibling (a member, the table, the map itself) kills the container's:

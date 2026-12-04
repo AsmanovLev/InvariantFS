@@ -42,6 +42,9 @@ static inline double fuse_now_sec(void)
 
 static invfs_volume *g_vol;
 static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_mem_trace;
+static const char *g_mem_trace_path;
+static volatile sig_atomic_t g_mem_trace_now = 0;
 
 /* ---- foreground write-path arrival clock (WP626) ----------------------
  *
@@ -385,6 +388,66 @@ static fs_entry *g_entries;
 static int g_nentries, g_cap;
 static fs_entry *g_stage_entries;
 static int g_nstage, g_stage_cap;
+
+/* Opt-in / on-demand (SIGUSR2) memory snapshots for the live daemon. RSS is
+ * the process measurement; the table, ARC, and metadata-index figures below
+ * are separately-accounted heap allocations already included in RSS. */
+static void mem_trace_sample(const char *reason, int force)
+{
+    unsigned long long rss_kb = 0, hwm_kb = 0;
+    unsigned threads = 0;
+    size_t table_live = 0, table_cap = 0, stage_live = 0, stage_cap = 0;
+    invfs_arc_stats arc = {0};
+    invfs_mem_stats mstat = {0};
+    FILE *f;
+    char line[256];
+
+    if (!g_mem_trace && !force) return;
+    f = fopen("/proc/self/status", "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "VmRSS: %llu kB", &rss_kb) == 1) continue;
+            if (sscanf(line, "VmHWM: %llu kB", &hwm_kb) == 1) continue;
+            (void)sscanf(line, "Threads: %u", &threads);
+        }
+        fclose(f);
+    }
+
+    pthread_mutex_lock(&g_io_lock);
+    table_live = (size_t)g_nentries * sizeof(fs_entry);
+    table_cap = (size_t)g_cap * sizeof(fs_entry);
+    stage_live = (size_t)g_nstage * sizeof(fs_entry);
+    stage_cap = (size_t)g_stage_cap * sizeof(fs_entry);
+    if (g_vol) {
+        vol_arc_stats(g_vol, &arc);
+        vol_mem_stats(g_vol, &mstat);
+    }
+    pthread_mutex_unlock(&g_io_lock);
+
+    FILE *out = stderr;
+    FILE *trace_fp = NULL;
+    if (g_mem_trace_path) {
+        trace_fp = fopen(g_mem_trace_path, "a");
+        if (trace_fp) out = trace_fp;
+    }
+    fprintf(out,
+            "[mem-trace] %s rss=%lluKiB hwm=%lluKiB threads=%u "
+            "file-table=%zu/%zuB staged=%zu/%zuB "
+            "ARC-payload=%zu/%zuB(entries=%u) "
+            "meta-idx=%zuB(bm=%zu pba=%zu[%zu] delta=%zu[%zu] "
+            "heat=%zu[%zu] tier=%zu cmap=%zu other=%zu)\n",
+            reason, rss_kb, hwm_kb, threads,
+            table_live, table_cap, stage_live, stage_cap,
+            arc.bytes, arc.budget, arc.entries,
+            mstat.total_bytes, mstat.bitmap_bytes,
+            mstat.pba_ref_bytes, mstat.pba_ref_entries,
+            mstat.delta_idx_bytes, mstat.delta_entries,
+            mstat.heat_tab_bytes, mstat.heat_entries,
+            mstat.tier_bytes, mstat.cpack_map_bytes,
+            mstat.other_meta_bytes);
+    fflush(out);
+    if (trace_fp) fclose(trace_fp);
+}
 
 /* sort helpers */
 
@@ -2688,6 +2751,22 @@ static void on_sweep_signal(int sig)
 #endif
 }
 
+static void on_mem_trace_signal(int sig)
+{
+    (void)sig;
+    g_mem_trace_now = 1;
+}
+
+static void install_mem_trace_signal(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_mem_trace_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR2, &sa, NULL);
+}
+
 /* WP134: a USR1 / user.invfs.sweep pass arms the same rollback window the
  * offline and watermark passes arm, so say so -- and say how to use it --
  * while the operator is still in front of the terminal that asked for it.
@@ -3008,11 +3087,13 @@ static void *fuse_sweep_thread(void *arg)
 {
     (void)arg;
     signal(SIGUSR1, on_sweep_signal);
+    install_mem_trace_signal();
     const char *iv = getenv("INVFS_SWEEP_INTERVAL");
     /* Default -1: never swept automatically. 0 = always sweep on every tick.
      * >0 = sweep periodically every N seconds. */
     int interval = iv ? atoi(iv) : -1;
     int tick = 0;
+    int mem_trace_ticks = 0;
     /* WP626: how many consecutive ticks the drain yielded to a live write
      * path (reset when a drain runs). Printed, because a deferral that is
      * silent is indistinguishable from a drain that had nothing to do. */
@@ -3077,6 +3158,14 @@ static void *fuse_sweep_thread(void *arg)
     for (;;) {
         sleep(1);
         if (g_shutdown) break;
+        if (g_mem_trace_now) {
+            g_mem_trace_now = 0;
+            mem_trace_sample("sigusr2", 1);
+        }
+        if (g_mem_trace && ++mem_trace_ticks >= 60) {
+            mem_trace_ticks = 0;
+            mem_trace_sample("periodic", 0);
+        }
         if (g_sweep_now) {
             g_sweep_now = 0;
             if (!g_sweep_busy) {
@@ -4663,6 +4752,12 @@ int main(int argc, char *argv[])
     /* usage: invf-fuse [-f] [-o opt[,opt...]] <image> <mountpoint> */
     const char *img = NULL, *mnt = NULL, *opts = NULL;
     int fg = 0, err, i;
+    const char *mem_trace_env = getenv("INVFS_MEM_TRACE");
+    g_mem_trace = mem_trace_env && *mem_trace_env &&
+                  strcmp(mem_trace_env, "0") != 0 &&
+                  strcmp(mem_trace_env, "false") != 0;
+    if (g_mem_trace && mem_trace_env[0] == '/')
+        g_mem_trace_path = mem_trace_env;
     g_argv0 = (argc > 0) ? argv[0] : NULL;   /* WP623: root-storage mark */
 
     /* WP50: --probe-uuid <dev> — print the volume's 16-byte uuid as hex if
@@ -5070,6 +5165,7 @@ int main(int argc, char *argv[])
     if (perf_trace_enabled())
         fprintf(stderr, "[perf-trace %.3fs] file table complete (%d files)\n", fuse_now_sec() - t_main_start, g_nentries);
     fprintf(stderr, "InvariantFS mounted: %d files\n", g_nentries);
+    mem_trace_sample("after-file-table", 0);
     /* Now, not at vol_open: see the note there. The walk above already computed
      * this map, so this is normally a no-op; it is here so a volume whose walk
      * was short still gets the map warmed before a sweep can need it. */
@@ -5244,6 +5340,7 @@ int main(int argc, char *argv[])
          * than accepting USR1 forever: without a worker g_sweep_now is a flag
          * nobody reads, and that is exactly the failure this placement fixes. */
         signal(SIGUSR1, on_sweep_signal);
+        install_mem_trace_signal();
         {
             pthread_t tid;
             if (pthread_create(&tid, NULL, fuse_sweep_thread, NULL) == 0) {

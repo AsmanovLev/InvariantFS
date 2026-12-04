@@ -2406,6 +2406,7 @@ int vol_write_devt(invfs_volume *v);
 /* Load/rebuild the tier + rawm indexes from their owner records (once per
  * open, after the inode scan built the indexes). */
 void wp25_index_load(invfs_volume *v);
+size_t cpack_map_cache_mem_bytes(invfs_volume *v);
 
 /* Flush-time owner-record sync for dirty tier/rawm indexes (the maps are
  * durable first; the owner record names only durable
