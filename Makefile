@@ -2067,22 +2067,23 @@ release: unflag all helpers
 # each release:
 #   make release && make release-sums
 # into packaging/PKGBUILD (sha256sums), packaging/gentoo/invfs-<v>.ebuild
-# (BLAKE2B, which is what portage wants) and packaging/void/files/ (the
+# (BLAKE2B_256 and SIZE) and packaging/void/files/ (the
 # .sha256 xbps-src checks).
 release-sums: release
-# portage wants BLAKE2B (32-byte digest) + size, which is b2sum -l 256
-# output -- NOT openssl's blake2b512, which is a different length.
+# The Gentoo ebuild pins BLAKE2b-256 (32-byte digest) independently of
+# SHA256SUMS, using `b2sum -l 256`, plus the archive byte size.
 	@s=$$(cut -d' ' -f1 $(DIST)/SHA256SUMS); n=$(RELEASE_NAME); \
+	gv='$(RELEASE_VERSION)'; gv=$${gv#v}; gv=$$(printf '%s' "$$gv" | sed 's/-rc/_rc/'); \
 	f=$(DIST)/$$n.tar.zst; \
 	echo "artifact: $$n"; \
 	echo; echo "# packaging/PKGBUILD"; \
 	printf "sha256sums=('%s'\n            '  %s')\n" "$$s" "$$n"; \
-	echo; echo "# packaging/gentoo/invfs-$(RELEASE_VERSION).ebuild (BLAKE2B)"; \
+	echo; echo "# packaging/gentoo/invfs-$$gv.ebuild (BLAKE2b-256)"; \
 	if command -v b2sum >/dev/null 2>&1; then \
 	    sz=$$(wc -c < "$$f" | tr -d ' '); \
-	    printf "BLAKE2B=\"%s\" size=%s\n" "$$(b2sum -l 256 "$$f" | cut -d' ' -f1)" "$$sz"; \
+	    printf "BLAKE2B_256=\"%s\" SIZE=\"%s\"\n" "$$(b2sum -l 256 "$$f" | cut -d' ' -f1)" "$$sz"; \
 	else \
-	    echo "(install coreutils 'b2sum' to print the portage BLAKE2B line)"; \
+	    echo "(install coreutils 'b2sum' to print the portage BLAKE2b-256 line)"; \
 	fi; \
 	echo; echo "# packaging/void/files/$$n.tar.zst.sha256"; \
 	echo "$$s  $$n.tar.zst"; \

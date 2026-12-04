@@ -788,7 +788,7 @@ jobs:
   # The ebuild installs prebuilt binaries (no BUILD_DEPENDS); the RDEPENDs
   # come from the official binhost so nothing compiles but our own tree
   # (built by `make release` below). Distfiles are staged locally and the
-  # Manifest regenerated -- the ebuild's BLAKE2B/SIZE pins are provenance
+  # Manifest regenerated -- the ebuild's BLAKE2B_256/SIZE pins are provenance
   # notes, portage's Manifest does the real verification.
   packaging-gentoo:
     needs: [scope]
@@ -830,7 +830,9 @@ jobs:
           printf '[invfs-local]\nlocation = %s\n' "$OVERLAY" > /etc/portage/repos.conf/invfs-local.conf
           EB="invfs-$PV.ebuild"
           cp "packaging/gentoo/$EB" "$OVERLAY/sys-apps/invfs/"
-          cp "$ART" dist/SHA256SUMS "$(portageq envvar DISTDIR)/"
+          DIST=$(portageq envvar DISTDIR)
+          cp "$ART" "$DIST/"
+          cp dist/SHA256SUMS "$DIST/invfs-v${PV/_rc/-rc}-x86_64-SHA256SUMS"
           ( cd "$OVERLAY/sys-apps/invfs" && ebuild "$EB" manifest )
           mkdir -p /etc/portage/package.accept_keywords
           echo 'sys-apps/invfs ~amd64' >> /etc/portage/package.accept_keywords/invfs

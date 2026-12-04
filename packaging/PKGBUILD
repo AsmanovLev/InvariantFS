@@ -9,15 +9,10 @@
 #   cd packaging && makepkg -si
 #
 # Checksum provenance: the sha256 pinned below is the one in the published
-# dist/SHA256SUMS, which `make release SIGNING_KEY=...` detach-signs
-# (ed25519). makepkg cannot verify that signature directly -- it only
-# checks signatures over source files themselves -- so the chain this file
-# relies on is:
-#     pinned sha256 -> dist/SHA256SUMS -> SHA256SUMS.sig -> author pubkey
-# The same chain packaging/bootstrap.sh checks, with --check-only /
-# --pubkey. To have makepkg itself enforce a signature, publish a detached
-# signature over the tarball and add it to source=() plus validpgpkeys=;
-# see docs/INSTALL-MATRIX.md.
+# dist/SHA256SUMS. The tag release workflow publishes a Sigstore bundle fo
+# that manifest; makepkg does not verify the bundle, so this recipe relies on
+# its pinned archive digest. A local `make release SIGNING_KEY=...` can also
+# produce an OpenPGP signature for packaging/bootstrap.sh to verify.
 #
 # `make release-sums` prints the line (and the release.yml repin job
 # writes it back automatically after publish):

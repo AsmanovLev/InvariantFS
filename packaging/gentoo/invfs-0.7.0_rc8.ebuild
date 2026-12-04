@@ -3,6 +3,9 @@
 
 EAPI=8
 
+VERIFY_SIG_METHOD=sigstore
+inherit verify-sig
+
 # Consumes the PUBLISHED RELEASE ARTIFACT (see docs/INSTALL-MATRIX.md).
 # Gentoo already has the build deps installed by the ebuild; the artifact
 # ships prebuilt bin/invf-* and the codecpack helpers, so this ebuild
@@ -11,35 +14,37 @@ EAPI=8
 #
 # AUR-style local install:
 #     mkdir -p /var/db/repos/local/invfs
-#     cp invfs-0.6.6.ebuild /var/db/repos/local/invfs/
+#     cp invfs-0.7.0_rc8.ebuild /var/db/repos/local/invfs/
 #     echo 'sys-apps/invfs' >> /etc/portage/package.accept_keywords
-#     echo 'sys-apps/invfs **' >> /etc/portage/package.mask   # only if needed
 #     emerge --ask sys-apps/invfs
 #
-# Checksum provenance: BLAKE2B digest below is the sha256 line from the
-# published dist/SHA256SUMS, re-expressed as blake2b (what portage wants).
-# `make release-sums` prints the pair. The published SHA256SUMS is
-# detach-signed (ed25519) by `make release SIGNING_KEY=...`; portage cannot
-# verify that signature itself, so the chain is:
-#     pinned BLAKE2B -> dist/SHA256SUMS -> SHA256SUMS.sig -> author pubkey
-# the same chain packaging/bootstrap.sh --check-only --pubkey checks.
+# BLAKE2B_256 is a separate BLAKE2b-256 digest of the archive, not a
+# re-expression of its SHA-256. The ebuild verifies it and SIZE before
+# unpacking. With USE=verify-sig, the checksum manifest's Sigstore bundle is
+# checked against the exact GitHub Actions release workflow identity.
 
 MY_RELEASE="${PV/_rc/-rc}"
 MY_PN="invfs-v${MY_RELEASE}-x86_64"
 # The tarball unpacks to WORKDIR/${MY_PN}, not WORKDIR/${P}.
 S="${WORKDIR}"
 
-# Pinned digest of the release artifact, as portage wants it
-# The release workflow sets these from the final archive before publication.
-BLAKE2B="53879eb6f0baa0d09e59f9200a16ac8013cdf1901cb856184a4054601be7fcb9"
+# Additional release digest checked before unpacking. The pin helper and
+# release-sums target calculate BLAKE2b-256 independently of SHA256SUMS.
+BLAKE2B_256="53879eb6f0baa0d09e59f9200a16ac8013cdf1901cb856184a4054601be7fcb9"
 SIZE="3309864"
 
 DESCRIPTION="Semantic content-addressed filesystem with a bit-exactness invariant"
 HOMEPAGE="https://github.com/AsmanovLev/InvariantFS"
 SRC_URI="
 	https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/${MY_PN}.tar.zst
-	https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/SHA256SUMS
+	https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/SHA256SUMS -> ${MY_PN}-SHA256SUMS
+	verify-sig? (
+		https://github.com/AsmanovLev/InvariantFS/releases/download/v${MY_RELEASE}/SHA256SUMS.sigstore -> ${MY_PN}-SHA256SUMS.sigstore
+	)
 "
+
+VERIFY_SIG_CERT_IDENTITY="https://github.com/AsmanovLev/InvariantFS/.github/workflows/release.yml@refs/tags/v${MY_RELEASE}"
+VERIFY_SIG_CERT_OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
 LICENSE="GPL-2"
 SLOT="0"
@@ -53,21 +58,36 @@ RDEPEND="
 	sys-libs/zlib
 	sys-fs/fuse:3
 "
+BDEPEND+=" sys-apps/coreutils"
 
 # Nothing to build: the artifact ships the compiled engine.
 src_compile() {
 	: # prebuilt
 }
 
-# Explicit unpack: the default left an empty WORKDIR with no error,
-# so unpack here is explicit tar/cp (loud on failure) instead.
+# Explicit unpack: verify archive size, BLAKE2b-256, optional Sigstore bundle,
+# and SHA256SUMS before extracting anything into WORKDIR.
 src_unpack() {
 	mkdir -p "${WORKDIR}" && cd "${WORKDIR}" || die "cannot cd WORKDIR"
+	local archive="${DISTDIR}/${MY_PN}.tar.zst"
+	local sums="${DISTDIR}/${MY_PN}-SHA256SUMS"
+	local sig="${DISTDIR}/${MY_PN}-SHA256SUMS.sigstore"
+	local actual_size actual_blake2b_256
+	actual_size=$(wc -c < "${archive}" | tr -d '[:space:]')
+	[[ ${actual_size} == "${SIZE}" ]] || die "release archive size mismatch: ${actual_size} != ${SIZE}"
+	actual_blake2b_256=$(b2sum -l 256 "${archive}")
+	actual_blake2b_256=${actual_blake2b_256%% *}
+	[[ ${actual_blake2b_256} == "${BLAKE2B_256}" ]] || die "release archive BLAKE2b-256 mismatch"
+	if use verify-sig; then
+		verify-sig_verify_detached "${sums}" "${sig}"
+	fi
+	(cd "${DISTDIR}" && sha256sum --check --strict "${MY_PN}-SHA256SUMS") || die "release SHA256SUMS mismatch"
 	local t
 	for t in ${A}; do
 		case "$t" in
 			*.tar.zst|*.tar.zstd)
 				tar --zstd -xf "${DISTDIR}/$t" || die "tar failed: $t" ;;
+			*.sigstore|*-SHA256SUMS) : ;;
 			*)
 				cp "${DISTDIR}/$t" . || die "cp failed: $t" ;;
 		esac

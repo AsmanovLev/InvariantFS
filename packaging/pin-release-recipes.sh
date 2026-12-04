@@ -11,11 +11,11 @@ test -f "$ebuild"
 
 sha=$(sha256sum "$archive")
 sha=${sha%% *}
-blake=$(b2sum -l 256 "$archive")
-blake=${blake%% *}
+blake2b_256=$(b2sum -l 256 "$archive")
+blake2b_256=${blake2b_256%% *}
 size=$(wc -c < "$archive" | tr -d ' ')
 
 sed -i "s/^sha256sums=(.*)/sha256sums=('$sha')/" packaging/PKGBUILD
-sed -i "s/^BLAKE2B=.*/BLAKE2B=\"$blake\"/; s/^SIZE=.*/SIZE=\"$size\"/" "$ebuild"
+sed -i "s/^BLAKE2B_256=.*/BLAKE2B_256=\"$blake2b_256\"/; s/^SIZE=.*/SIZE=\"$size\"/" "$ebuild"
 sed -i "s/^checksum=.*/checksum=\"$sha\"/" packaging/void/template
 sed -i "s|^sha256sums=.*|sha256sums=\"$sha  ${archive##*/}\"|" packaging/alpine/APKBUILD

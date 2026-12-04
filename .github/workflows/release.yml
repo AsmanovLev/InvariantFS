@@ -39,6 +39,8 @@ jobs:
         run: make -j"$(nproc)"
       - name: version sync check
         run: sh packaging/stamp-version.sh --check
+      - name: release recipe pin test
+        run: bash tools/test-release-pins.sh
       - name: repo hygiene
         run: bash tools/check-repo-hygiene.sh
       - name: unit tests
@@ -47,6 +49,9 @@ jobs:
   tarball:
     needs: [test-gate]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,12 +67,24 @@ jobs:
         run: make release RELEASE_VERSION="$TAG"
       - name: verify checksums
         run: cd dist && sha256sum -c SHA256SUMS
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.3
+      - name: sign and verify release checksums
+        run: |
+          set -euo pipefail
+          bundle=dist/SHA256SUMS.sigstore
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+          cosign sign-blob dist/SHA256SUMS --bundle "$bundle" --yes
+          cosign verify-blob dist/SHA256SUMS --bundle "$bundle" \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - uses: actions/upload-artifact@v7
         with:
           name: dist-tarball
           path: |
             dist/*.tar.zst
             dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore
 
   deb:
     needs: [test-gate]
