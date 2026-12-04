@@ -12,16 +12,15 @@
 #   xbps-install -s ./hostpkgdir/invfs-0.6.0_1.x86_64.xbps
 #
 # Checksum provenance: the sha256 in distfiles/MANIFEST below is the one in
-# the published dist/SHA256SUMS, which `make release SIGNING_KEY=...`
-# detach-signs (ed25519). xbps-src checks the .sha256 in its files/ dir, not
-# a signature, so the chain is:
-#     files/*.sha256 -> dist/SHA256SUMS -> SHA256SUMS.sig -> author pubkey
-# the same chain packaging/bootstrap.sh --check-only --pubkey checks.
+# the published dist/SHA256SUMS. The tag release workflow publishes a
+# Sigstore bundle for that manifest; xbps-src checks its pinned .sha256, not
+# the bundle. A local `make release SIGNING_KEY=...` can also produce an
+# OpenPGP signature for packaging/bootstrap.sh to verify.
 
 pkgname=invfs
-# Test hook: the packaging suite overrides this to the artifact under
+# Test hook: the packaging suite overrides this to the artifact unde
 # test (INVFS_TEMPLATE_VERSION); real xbps-src builds use the default.
-# The release.yml repin job re-pins version + checksum below after
+# The release.yml repin job re-pins version + checksum below afte
 # publish; hands stay off unless it fails.
 _releasever=${INVFS_TEMPLATE_VERSION:-0.7.0-rc8}
 version=${_releasever//-/}

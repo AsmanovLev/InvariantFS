@@ -12,7 +12,7 @@
 #   * the reported version matches the artifact's VERSION file
 #
 # The recipe is really executed -- the script sources packaging/PKGBUILD,
-# packaging/void/template and packaging/gentoo/invfs-*.ebuild and calls their
+# packaging/void/template and packaging/gentoo/invfs-*.ebuild and calls thei
 # package()/do_install()/src_install() with makepkg/xbps-src/portage's
 # variables. Only the two or three functions that are not part of "where do
 # the files go" (vmkdir, systemd_dounit, cd to $S) are stubbed, and each
@@ -45,7 +45,7 @@ REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 # /tmp is a tmpfs on this host: it is RAM. Staging a packaging run there makes
 # the run fail on space and report it as "did not install a plain page" -- a
 # claim about the product that was really about the disk (see INCIDENTS.md).
-# WP205: the root comes from the shared picker, which prefers real disk for
+# WP205: the root comes from the shared picker, which prefers real disk fo
 # exactly that reason; keep the variable overridable.
 WORK="${WORK:-$(invfs_scratch_root)/invfs-pkgtest.$$}"
 # Single %, not %%: `%%/*` strips the LONGEST suffix starting with a slash,
@@ -87,6 +87,8 @@ VER=${ARTBASE#invfs-}
 VER=${VER%-x86_64.tar.zst}
 note "artifact: $ARTBASE"
 note "expected: $(cut -d' ' -f1 "$SUM")"
+note "checking release version sync + generated recipe pins (sha256, BLAKE2b-256, size)"
+bash "$REPO/tools/test-release-pins.sh" "$ART" "v$VER" || fail "release recipe pin / version sync check failed"
 
 # The artifact's own idea of its version
 VFILE=$(tar --zstd -xOf "$ART" --wildcards '*/VERSION' | head -1)
@@ -232,16 +234,36 @@ stage_arch() {
 # 2. GENTOO — run the ebuild's own src_install()
 # --------------------------------------------------------------------------
 stage_gentoo() {
-    d="$WORK/gentoo"; mkdir -p "$d" "$d/image"
-    tar --zstd -xf "$ART" -C "$d"
-    WORKDIR="$d"                 # portage's $WORKDIR; the ebuild derives $S
-    ED="$d/image"                  # portage's $ED (the staging root)
+    d="$WORK/gentoo"; mkdir -p "$d" "$d/image" "$d/dist"
     PV=${VFILE#v}
     PV=${PV/-rc/_rc}
-    # the ONLY things stubbed: portage's unit-file helper, and its shell setup
+    ebuild="$REPO/packaging/gentoo/invfs-$PV.ebuild"
+    if [ ! -f "$ebuild" ]; then
+        ebuild=$(printf '%s\n' "$REPO"/packaging/gentoo/invfs-*.ebuild | sort -V | tail -1)
+    fi
+    [ -f "$ebuild" ] || { fail "gentoo: no ebuild found under packaging/gentoo"; return 1; }
+
+    # Stub Portage helpers cleanly so the ebuild's own src_unpack/src_install run.
+    inherit() { :; }
+    use() { [ "${TEST_GENTOO_USE_VERIFYSIG:-0}" = 1 ]; }
+    verify-sig_verify_detached() { :; }
+    die() { echo "DIE: $*" >&2; exit 1; }
     systemd_dounit() { :; }        # portage: installs unit files into $ED
+
+    cp "$ART" "$d/dist/$ARTBASE"
+    b2=$(b2sum -l 256 "$ART" | cut -d' ' -f1)
+    sz=$(wc -c < "$ART" | tr -d ' ')
+    DISTDIR="$d/dist"
+    WORKDIR="$d"                 # portage's $WORKDIR; the ebuild derives $S
+    ED="$d/image"                # portage's $ED (the staging root)
+    A="$ARTBASE ${ARTBASE%.tar.zst}-SHA256SUMS"
+    cp "$SUM" "$DISTDIR/${ARTBASE%.tar.zst}-SHA256SUMS"
+
     ( set -e
-        . "$REPO/packaging/gentoo/invfs-$PV.ebuild"
+      . "$ebuild"
+      BLAKE2B_256="$b2"
+      SIZE="$sz"
+      src_unpack
       src_install
     ) > "$d/log" 2>&1
     rc=$?
@@ -250,14 +272,36 @@ stage_gentoo() {
           # same line is the same as never printing it -- which is exactly what
           # CI showed: a bare "rc=127" with no indication which command was
           # missing. Same discard-the-signal shape as the invf-ls check.
-          echo "   --- ebuild src_install log (last 20 lines) ---" >&2
+          echo "   --- ebuild src_unpack/src_install log (last 20 lines) ---" >&2
           tail -20 "$d/log" >&2
           echo "   --- end log ---" >&2
-          fail "gentoo: ebuild src_install() failed (rc=$rc)"
+          fail "gentoo: ebuild src_unpack/src_install() failed (rc=$rc)"
         return 1
     fi
-    pass "gentoo: ebuild src_install() ran clean"
+    pass "gentoo: ebuild src_unpack() + src_install() ran clean"
     assert_tree "$ED" "gentoo"; assert_version "$ED" "gentoo"
+
+    # Negative controls on src_unpack(): a tampered archive or SHA256SUMS must fail closed.
+    mkdir -p "$d/bad-arch" "$d/bad-work1" "$d/bad-sums" "$d/bad-work2"
+    cp "$ART" "$d/bad-arch/$ARTBASE"
+    printf 'x' >> "$d/bad-arch/$ARTBASE"
+    cp "$SUM" "$d/bad-arch/${ARTBASE%.tar.zst}-SHA256SUMS"
+    if ( set -e; DISTDIR="$d/bad-arch"; WORKDIR="$d/bad-work1"; A="$ARTBASE"; \
+         . "$ebuild"; BLAKE2B_256="$b2"; SIZE="$sz"; src_unpack ) > "$d/bad1.log" 2>&1; then
+        fail "gentoo: src_unpack() ACCEPTED tampered archive"
+    else
+        pass "gentoo: src_unpack() REJECTED tampered archive"
+    fi
+
+    cp "$ART" "$d/bad-sums/$ARTBASE"
+    echo "0000000000000000000000000000000000000000000000000000000000000000  $ARTBASE" \
+        > "$d/bad-sums/${ARTBASE%.tar.zst}-SHA256SUMS"
+    if ( set -e; DISTDIR="$d/bad-sums"; WORKDIR="$d/bad-work2"; A="$ARTBASE"; \
+         . "$ebuild"; BLAKE2B_256="$b2"; SIZE="$sz"; src_unpack ) > "$d/bad2.log" 2>&1; then
+        fail "gentoo: src_unpack() ACCEPTED tampered SHA256SUMS"
+    else
+        pass "gentoo: src_unpack() REJECTED tampered SHA256SUMS"
+    fi
 }
 
 # --------------------------------------------------------------------------
@@ -342,7 +386,7 @@ stage_debian() {
     # build writes its objects and binaries straight into the worktree and
     # the two builds clobber each other's output. Not linking .git is
     # deliberate too: a Debian source package has no .git either, so this
-    # exercises the Makefile's VERSION fallback (the tarball case) rather
+    # exercises the Makefile's VERSION fallback (the tarball case) rathe
     # than quietly depending on a git checkout.
     b="$WORK/debsrc"; mkdir -p "$b"
     for e in "$REPO"/*; do
@@ -359,7 +403,7 @@ stage_debian() {
 
     note "debian: dpkg-buildpackage -b in $b (compiles; may take a few minutes)"
     # debhelper's dh_auto_test would run the whole unit suite, which belongs
-    # to `make test` / CI and is not what this suite is checking. debhelper
+    # to `make test` / CI and is not what this suite is checking. debhelpe
     # honours DEB_BUILD_OPTIONS=nocheck (there is no --no-check flag on
     # dpkg-buildpackage itself). Set INVFS_PKG_DEB_CHECKS=1 to run it anyway.
     dbo=nocheck
@@ -627,7 +671,7 @@ sig_case() {
     SRVPID=$!
     sleep 1
     # DESTDIR so the case runs unprivileged: --prefix outside $HOME would
-    # (correctly) demand root, which would make this a test of sudo rather
+    # (correctly) demand root, which would make this a test of sudo rathe
     # than of signature verification.
     set -- --release --version "$VER" --prefix /usr --yes "$@"
     [ -n "$key" ] && set -- --pubkey "$key" "$@"

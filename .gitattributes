@@ -5,8 +5,10 @@
 *.ebuild text eol=lf
 *.spec text eol=lf
 PKGBUILD text eol=lf
+APKBUILD text eol=lf
 template text eol=lf
 Makefile text eol=lf
+tools/man-coverage-allow.txt text eol=lf
 
 # The vendored codecpack tree is BYTE-COMPARED against the registry checkout
 # by tools/check-codecpack-sync.sh layer C (`mirror` packs must be identical).

@@ -27,18 +27,25 @@ in those words rather than leaving the old claim standing.
 
 ## 1. The artifact
 
-One artifact, four packagers. `make release` produces:
+One artifact, four packagers. `make release` produces the tarball and
+`SHA256SUMS`; the tag release workflow adds the Sigstore bundle before
+publishing:
 
 | file | what it is |
 |---|---|
 | `dist/invfs-<ver>-<arch>.tar.zst` | prebuilt `bin/invf-*`, the codecpacks with their C helpers already built, and the `packaging/` tree |
 | `dist/SHA256SUMS` | the artifact's sha256 |
-| `SHA256SUMS.sig` (in `dist/`) | detached ed25519 signature **of the sums file** (only with `SIGNING_KEY=`) |
+| `SHA256SUMS.sigstore` | GitHub OIDC/Sigstore bundle over `SHA256SUMS`, created and verified by the tag release workflow |
+| `SHA256SUMS.sig` (optional) | detached OpenPGP signature over `SHA256SUMS` from a local `make release SIGNING_KEY=...` |
 
-The signature covers `SHA256SUMS` rather than the tarball directly, so one
-signature covers every file published under a release tag. It is opt-in and
-never silently skipped: without `SIGNING_KEY` the build prints
+The release workflow signs `SHA256SUMS` with its GitHub OIDC identity and
+verifies that identity before publishing. The signature authenticates the
+manifest, whose SHA-256 line covers the source tarball. The Gentoo ebuild can
+verify this chain when `USE=verify-sig` is enabled. A local `make release`
+also supports an optional OpenPGP signature; without `SIGNING_KEY`, it prints
 `release: NOTE: UNSIGNED ... do not publish this`.
+`packaging/bootstrap.sh` currently verifies the optional OpenPGP `.sig` when
+given `--pubkey`; it does not yet consume the Sigstore bundle.
 
 The tar is built with `tar --sort=name --owner=0 --group=0 --mtime=@0`, so
 **two builds of the same tree are byte-identical** (verified in

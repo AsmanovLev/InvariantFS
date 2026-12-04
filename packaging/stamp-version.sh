@@ -1,11 +1,65 @@
 #!/bin/sh
 set -eu
-TAG=${1:-${INVFS_VERSION:-}}
-[ -n "$TAG" ] || { echo "stamp-version: usage: stamp-version.sh <vX.Y.Z>"; exit 1; }
-VER="${TAG#v}"
-
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+
+if [ "${1:-}" = "--check" ]; then
+    TAG="${2:-}"
+    if [ -z "$TAG" ]; then
+        TAG=$(sed -n 's/^#define INVFS_VERSION_STRING "\(.*\)"/\1/p' src/core/invarifs.h | tr -d '\r' | head -1)
+    fi
+    [ -n "$TAG" ] || { echo "stamp-version --check: cannot determine version" >&2; exit 1; }
+    VER="${TAG#v}"
+    ARCHVER=$(printf '%s' "$VER" | tr -d '-')
+    RPMVER=$(printf '%s' "$VER" | tr '-' '~')
+    GENTOO_VER=$(printf '%s' "$VER" | sed 's/-rc/_rc/')
+    bad=0
+    check_eq() {
+        label="$1"; got=$(printf '%s' "$2" | tr -d '\r'); want=$(printf '%s' "$3" | tr -d '\r')
+        if [ "$got" != "$want" ]; then
+            echo "stamp-version --check: MISMATCH in $label: got '$got', expected '$want'" >&2
+            bad=1
+        fi
+    }
+    hver=$(sed -n 's/^#define INVFS_VERSION_STRING "\(.*\)"/\1/p' src/core/invarifs.h | head -1)
+    check_eq "src/core/invarifs.h" "$hver" "v$VER"
+    pkgv=$(sed -n 's/^pkgver=//p' packaging/PKGBUILD | head -1)
+    pkgr=$(sed -n 's/^_releasever=//p' packaging/PKGBUILD | head -1)
+    check_eq "packaging/PKGBUILD pkgver" "$pkgv" "$ARCHVER"
+    check_eq "packaging/PKGBUILD _releasever" "$pkgr" "$VER"
+    specv=$(sed -n 's/^Version:[[:space:]]*//p' packaging/invfs.spec | head -1)
+    check_eq "packaging/invfs.spec" "$specv" "$RPMVER"
+    voidv=$(sed -n 's/^_releasever=\${INVFS_TEMPLATE_VERSION:-\(.*\)}/\1/p' packaging/void/template | head -1)
+    check_eq "packaging/void/template" "$voidv" "$VER"
+    apkv=$(sed -n 's/^_releasever=\${INVFS_APK_VERSION:-\(.*\)}/\1/p' packaging/alpine/APKBUILD | head -1)
+    check_eq "packaging/alpine/APKBUILD" "$apkv" "$VER"
+    nixv=$(sed -n 's/^[[:space:]]*version = "\(.*\)";/\1/p' packaging/nix/default.nix | head -1)
+    check_eq "packaging/nix/default.nix" "$nixv" "$VER"
+    debv=$(sed -n '1s/^invfs (\([^)]*\)-1).*/\1/p' packaging/debian/changelog)
+    check_eq "packaging/debian/changelog" "$debv" "$VER"
+    wfv=$(sed -n "s/^[[:space:]]*default:[[:space:]]*'\(v[^']*\)'.*/\1/p" .github/workflows/release.yml | head -1)
+    check_eq ".github/workflows/release.yml dispatch default" "$wfv" "v$VER"
+    eb_count=0
+    for eb in packaging/gentoo/invfs-*.ebuild; do
+        [ -f "$eb" ] || continue
+        eb_count=$((eb_count + 1))
+        if [ "$eb" != "packaging/gentoo/invfs-$GENTOO_VER.ebuild" ]; then
+            echo "stamp-version --check: stale ebuild present: $eb (expected only invfs-$GENTOO_VER.ebuild)" >&2
+            bad=1
+        fi
+    done
+    if [ ! -f "packaging/gentoo/invfs-$GENTOO_VER.ebuild" ] || [ "$eb_count" -ne 1 ]; then
+        echo "stamp-version --check: expected single packaging/gentoo/invfs-$GENTOO_VER.ebuild (found $eb_count)" >&2
+        bad=1
+    fi
+    [ "$bad" -eq 0 ] || exit 1
+    echo "stamp-version --check: ok ($TAG across all recipes)"
+    exit 0
+fi
+
+TAG=${1:-${INVFS_VERSION:-}}
+[ -n "$TAG" ] || { echo "stamp-version: usage: stamp-version.sh <vX.Y.Z> | --check [vX.Y.Z]"; exit 1; }
+VER="${TAG#v}"
 
 # USE THIS SCRIPT, never a hand edit of one file. Every packaging lane derives
 # the version from its own file (PKGBUILD pkgver, the spec, the ebuild name, the
@@ -35,7 +89,7 @@ if [ -f packaging/invfs.spec ]; then
     sed -i "s/^Version:.*/Version:        $RPMVER/" packaging/invfs.spec
 fi
 
-# 4. void/template
+# 4. void/template & alpine/APKBUILD
 if [ -f packaging/void/template ]; then
     sed -i "s/^_releasever=.*/_releasever=\${INVFS_TEMPLATE_VERSION:-$VER}/" packaging/void/template
 fi
@@ -43,7 +97,17 @@ if [ -f packaging/alpine/APKBUILD ]; then
     sed -i "s/^_releasever=.*/_releasever=\${INVFS_APK_VERSION:-$VER}/" packaging/alpine/APKBUILD
 fi
 
-# 5. gentoo ebuild
+# 5. nix/default.nix
+if [ -f packaging/nix/default.nix ]; then
+    sed -i "s/^[[:space:]]*version = \".*\";/  version = \"$VER\";/" packaging/nix/default.nix
+fi
+
+# 6. release.yml workflow_dispatch fallback
+if [ -f .github/workflows/release.yml ]; then
+    sed -i "s/^\([[:space:]]*default:[[:space:]]*\)'v[^']*'/\1'v$VER'/" .github/workflows/release.yml
+fi
+
+# 7. gentoo ebuild: keep only the current release ebuild in the tree
 if [ -d packaging/gentoo ]; then
     GENTOO_VER=$(printf '%s' "$VER" | sed 's/-rc/_rc/')
     target="packaging/gentoo/invfs-$GENTOO_VER.ebuild"
@@ -53,9 +117,13 @@ if [ -d packaging/gentoo ]; then
             cp "$latest_ebuild" "$target"
         fi
     fi
+    for eb in packaging/gentoo/invfs-*.ebuild; do
+        [ -f "$eb" ] || continue
+        [ "$eb" = "$target" ] || rm -f "$eb"
+    done
 fi
 
-# 6. debian/changelog
+# 8. debian/changelog
 if [ -f packaging/debian/changelog ]; then
     if ! head -n 1 packaging/debian/changelog | grep -q "($VER-"; then
         date_str=$(date -R 2>/dev/null || date)
