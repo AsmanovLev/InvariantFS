@@ -16,11 +16,22 @@
 #   invfs.dev1_uuid=<hex>  force the second (shadow/mirror) volume
 #   invfs.sweepboot        maintenance boot (WP23): sweep engine-side and
 #                          reboot, never FUSE-mounting the volume
+#   invfs.survive_term     force -o survive_term (OpenRC/runit) without the
+#                          pre-mount invf-cat probe for systemd
+#   invfs.systemd          force systemd mode (no survive_term) without probing
 #   invfs.no_allow_other   mount WITHOUT allow_other, reproducing the WP225-era
 #                          guest state on demand (see FUSE_OPTS below)
 # Without them the first InvFS device is RAW; a second distinct one is DEV1.
 
 export PATH=/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+tlog() {
+    _up=0
+    if [ -r /proc/uptime ]; then
+        IFS=' ' read -r _up _ < /proc/uptime 2>/dev/null || _up=0
+    fi
+    printf '[initrd +%ss] %s\n' "${_up:-0}" "$*"
+}
 
 # The initramfs ships only bin/busybox + bin/sh; install the remaining
 # applet symlinks (mount, sleep, grep, insmod, chroot, ...). Without this
@@ -188,6 +199,7 @@ EOF
 
 echo "INVFS probe: [$PROBED]"
 echo "INVFS_RAW=$INVFS_RAW DEV1=$INVFS_DEV1"
+[ -n "$INVFS_DEV1" ] && export INVFS_DEV1
 
 # WP125: when the root volume will not come up, the box is only rescueable if
 # the repair tools are reachable from THIS shell. mkinitramfs.sh stages
@@ -299,7 +311,16 @@ mkdir -p /tmp /mnt/invfs
 # starts, with the initramfs rescue tool (read-only, no mount, no daemon).
 #
 # The option itself stays; tools/test-sigterm-exit.sh leg C pins its semantics.
-if invf-cat "$INVFS_RAW" /lib/systemd/systemd >/dev/null 2>&1 ||
+if has_opt invfs.systemd || [ "$(get_opt invfs.init_system)" = "systemd" ]; then
+    SURVIVE_TERM=""
+    tlog "init mode: systemd (cmdline override; offline probe skipped)"
+elif [ "$(get_opt invfs.survive_term)" = "0" ] || [ "$(get_opt invfs.survive_term)" = "no" ]; then
+    SURVIVE_TERM=""
+    tlog "init mode: systemd (cmdline invfs.survive_term=0; offline probe skipped)"
+elif has_opt invfs.survive_term || has_opt invfs.openrc || [ "$(get_opt invfs.init_system)" = "openrc" ]; then
+    SURVIVE_TERM="survive_term"
+    tlog "init mode: survive_term (cmdline override; offline probe skipped)"
+elif invf-cat "$INVFS_RAW" /lib/systemd/systemd >/dev/null 2>&1 ||
    invf-cat "$INVFS_RAW" /usr/lib/systemd/systemd >/dev/null 2>&1; then
     SURVIVE_TERM=""
 else
@@ -330,11 +351,7 @@ else
     tlog "pre-mount check: no fsck.invfs in this image"
 fi
 
-if [ -n "$INVFS_DEV1" ]; then
-    INVFS_DEV1="$INVFS_DEV1" invf-fuse -o "$FUSE_OPTS" -f "$INVFS_RAW" /mnt/invfs >/tmp/fuse.log 2>&1 &
-else
-    invf-fuse -o "$FUSE_OPTS" -f "$INVFS_RAW" /mnt/invfs >/tmp/fuse.log 2>&1 &
-fi
+invf-fuse -o "$FUSE_OPTS" -f "$INVFS_RAW" /mnt/invfs >/tmp/fuse.log 2>&1 &
 
 # The daemon announces "InvariantFS mounted: N files" only AFTER
 # build_file_table() -- a full enumeration of the volume. On a real rootfs
@@ -459,8 +476,13 @@ for mod in failover net_failover virtio_net; do
     done
 done
 
+# Preserve daemon and pre-mount fsck logs inside the mounted root so they
+# remain inspectable after chroot under /var/log/.
+mkdir -p /mnt/invfs/var/log 2>/dev/null || true
+[ -f /tmp/fuse.log ] && cp /tmp/fuse.log /mnt/invfs/var/log/fuse-boot.log 2>/dev/null || true
+[ -f /tmp/invfs-fsck.log ] && cp /tmp/invfs-fsck.log /mnt/invfs/var/log/invfs-bootcheck.log 2>/dev/null || true
+
 echo "Chrooting to InvFS root..."
-export INVFS_DEV1
 # Optional alternate init (documented cmdline option; can be used by the
 # Arch bring-up -- systemd may need additional fixes beyond WP66's H1;
 # see docs/ARCH-INSTALL.md). Defaults to /sbin/init.
