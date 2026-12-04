@@ -1130,7 +1130,7 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
         else
             all_pba = 0;
     }
-    if (need_map && !vol_pba_is_ready(v)) {
+    if (need_map && (!all_pba || !vol_pba_is_ready(v))) {
         if (getenv("INVFS_DEBUG_RETIRE"))
             fprintf(stderr, "[retire] path=REBUILD need_map=%d all_pba=%d ready=%d\n",
                     need_map, all_pba, vol_pba_is_ready(v));
@@ -1192,7 +1192,7 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
          * volume damaged where the dedupe suite expects clean -- the deferral
          * leaks space that nothing collects before a sweep. Waiting keeps the
          * exact answer the rebuild gave, with the walk off this thread. */
-        if (!getenv("INVFS_RETIRE_SYNC_REBUILD")) {
+        if (all_pba && !getenv("INVFS_RETIRE_SYNC_REBUILD")) {
             vol_pba_warmup_start(v);
             vol_pba_warmup_wait(v);
             if (!vol_pba_is_ready(v)) {

@@ -1,0 +1,63 @@
+.TH INVF-CONCAT 8 "2026-12" "InvariantFS" "System Administration"
+.SH NAME
+invf-concat \- concatenate files on the same mounted filesystem via copy_file_range
+.SH SYNOPSIS
+.B invf-concat
+.RB [ \-h | \-\-help ]
+.RB [ \-v | \-\-version ]
+.RB [ \-\- ]
+.I file1 file2
+.RI [ ... " fileN" ]
+.I out
+.SH DESCRIPTION
+.B invf-concat
+concatenates two or more regular files sequentially into
+.I out
+using
+.BR copy_file_range (2).
+Unlike offline tools that take a volume image argument,
+.B invf-concat
+operates purely on POSIX paths inside an already mounted filesystem (such as an
+.BR invf-fuse (8)
+mount).
+.PP
+Because data transfer is delegated to
+.BR copy_file_range (2),
+concatenation on a mounted InvariantFS volume runs zero-copy in the kernel and
+daemon without reading or recompressing payloads through user space, including
+when inputs mix RAW and SHADOW (deduplicated or compressed) files.
+.PP
+All input files and the parent directory of
+.I out
+must reside on the same filesystem
+.RI ( st_dev ).
+The output is staged in a temporary file in the destination directory, synced,
+and atomically moved into place with
+.BR rename (2),
+so overwriting an input path (for example
+.BR "invf-concat A B A" )
+is safe.
+.SH OPTIONS
+.TP
+.B \-h , \-\-help
+Print usage summary to standard error and exit with status 2.
+.TP
+.B \-v , \-\-version
+Print version information to standard error and exit with status 0.
+.TP
+.B \-\-
+End of options. Subsequent arguments are treated as file paths even if they
+begin with
+.BR \- .
+.SH EXIT STATUS
+0 on success or
+.BR \-\-version ;
+1 on runtime, validation, or I/O errors (including cross-filesystem inputs or a
+directory output path);
+2 on usage errors or
+.BR \-\-help .
+.SH SEE ALSO
+.BR invf-fuse (8),
+.BR invf-cat (8),
+.BR invarifs (7),
+.BR copy_file_range (2)

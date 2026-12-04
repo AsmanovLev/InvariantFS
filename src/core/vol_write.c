@@ -211,7 +211,8 @@ static int wsession_simple_old(const invfs_ast_hdr *ah,
     if (ah->num_children != 0) return 0;
     for (i = 0; i < ah->num_blocks; i++) {
         if (ents[i].length == 0 || ents[i].length > SEGMENT_SIZE ||
-            ents[i].block_id != i || ents[i].block_offset != 0)
+            ents[i].block_id != i || ents[i].block_offset != 0 ||
+            ents[i].file_offset != (uint64_t)i * SEGMENT_SIZE)
             return 0;
         if (ents[i].algo != INVFS_ALGO_NONE && ents[i].algo != INVFS_ALGO_LZ4 &&
             ents[i].algo != INVFS_ALGO_ZSTD)

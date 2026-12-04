@@ -64,6 +64,7 @@ map() {
         invf-rollback) echo "tools/invf-rollback.c packaging/man/invf-rollback.8" ;;
         invf-resize)   echo "src/cli/resize.c packaging/man/invf-resize.8" ;;
         invf-pack)     echo "tools/invf-pack.c packaging/man/invf-pack.8" ;;
+        invf-concat)   echo "src/cli/concat.c packaging/man/invf-concat.8" ;;
     esac
 }
 
@@ -71,7 +72,7 @@ ALLOW="$ROOT/tools/man-coverage-allow.txt"
 allowed() { [ -f "$ALLOW" ] && grep -qxF -- "$1" "$ALLOW"; }
 
 FAIL=0
-TOOLS="invf-sweep invf-verify invf-fsck invf-mkfs invf-import invf-cat invf-ls invf-stats invf-absorb invf-convert invf-fuse invf-rollback invf-resize invf-pack"
+TOOLS="invf-sweep invf-verify invf-fsck invf-mkfs invf-import invf-cat invf-ls invf-stats invf-absorb invf-convert invf-fuse invf-rollback invf-resize invf-pack invf-concat"
 
 for t in $TOOLS; do
     set -- $(map "$t")

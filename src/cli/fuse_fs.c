@@ -3246,70 +3246,31 @@ static void *fuse_sweep_thread(void *arg)
  * .fsync and .release so that fsync() before a crash actually persists
  * written data, and so mmap-writeback traffic (which may arrive between
  * the last close() and the final release) is committed too. */
-static int commit_wctx(wctx *c)
+static int commit_wctx_locked(wctx *c)
 {
     int rc = 0;
     if (!c) return 0;
-    /* WP626: .flush / .fsync / .release all funnel through here, so this is
-     * where the shutdown sync's commit traffic is announced. Same clock as
-     * invf_write: unpaid work the drain must not queue behind. */
-    fg_write_arrived();
     CD_SET("fuse-write");
-    pthread_mutex_lock(&g_io_lock);
-    if (!g_vol) { pthread_mutex_unlock(&g_io_lock); return -EIO; }
-    if (!c->ws) { pthread_mutex_unlock(&g_io_lock); return 0; }
+    if (!g_vol) return -EIO;
+    if (!c->ws) return 0;
     vol_ensure_path(g_vol, c->name);   /* auto-create parent dirs */
     rc = wctx_flush_tail_locked(c);
     if (rc == 0) rc = vol_write_commit(c->ws);
     if (rc != 0) {
-        /* late ENOSPC must be visible to the writer, never dropped
-         * silently (audit H4; Dokan already reports STATUS_DISK_FULL).
-         * The abort below rolls the volume back to the pre-session
-         * state, so a failed commit never leaves a torn file. WP85: for a
-         * stale handle the abort is the WHOLE point -- the session's
-         * segments belong to a retired generation, so retiring it here is
-         * what hands their blocks back instead of leaking them.
-         * F6: REMOVE the name instead of re-syncing it. A failed commit
-         * may have persisted PART of the session (size row without all
-         * segments, or vice versa); re-syncing re-exposes that torn
-         * state to readers as success (34KB of never-committed bytes
-         * served for a 958KB file, hash matching nothing ever written).
-         * Removal makes the failure complete-or-absent -- the project's
-         * own contract (see invf_fsync below) -- instead of torn-visible.
-         * A later create re-adds the name; reads until then fail loud. */
         fprintf(stderr, "invf: commit %s failed (%s)\n", c->name,
                 rc == -2 ? "ENOSPC" : (rc == -ESTALE ? "ESTALE" : "io"));
         vol_write_abort(c->ws);
-        /* WP607: the failed commit staged records (size row, segments)
-         * that must not ride to a later fence (healed-commit of a failed
-         * op -- the s35 0-byte shape). Unwind them now; the fence-doom
-         * alone is too late (it only runs when a fence fails, and a
-         * healed-then-fenced record commits as normal). */
         vol_delta_doom(g_vol);
         c->ws = NULL;
         dirty_del_locked(c);
         table_remove_name(c->name);
         vol_flush(g_vol);
-        pthread_mutex_unlock(&g_io_lock);
         return wrc_eno(rc);
     }
     vol_write_abort(c->ws);   /* committed: frees the session memory only */
     c->ws = NULL;
     dirty_del_locked(c);
-    /* re-stamp metadata with a fresh mtime (the commit carries the old
-     * ext, so mode/owner/xattrs survive; this updates the write time) */
     if (c->have_meta) {
-        /* The stamp's job is the WRITE TIME: "the commit carries the old ext, so
-         * mode/owner/xattrs survive". They did not. c->meta was captured when the
-         * session began (or at create), so a chmod that arrived during the open
-         * was written to the row and then UNDONE here by the stamp -- which is
-         * the whole of the NixOS store bug: nix creates 0644, fchmods 0755,
-         * closes, reads the mode back to compute its read-only pass, and the
-         * close stamp had put 0644 back, so it computed 0444. Every executable
-         * in an installed store landed non-executable. Reproduced locally in
-         * seconds with nix-store --add: ext4 gives 555, this mount gave 444.
-         *
-         * So re-read the row and keep every field except mtime. */
         invfs_meta_pub cur;
         uint64_t ino = vol_find(g_vol, c->name);
         if (ino && vol_get_meta(g_vol, ino, &cur) == 0) {
@@ -3329,8 +3290,21 @@ static int commit_wctx(wctx *c)
     vol_mark_pending(g_vol, vol_find(g_vol, c->name));   /* on-demand sweep */
     vol_flush(g_vol);
     table_sync_one_locked(c->name);
-    pthread_mutex_unlock(&g_io_lock);
     return 0;
+}
+
+static int commit_wctx(wctx *c)
+{
+    int rc;
+    if (!c) return 0;
+    /* WP626: .flush / .fsync / .release all funnel through here, so this is
+     * where the shutdown sync's commit traffic is announced. Same clock as
+     * invf_write: unpaid work the drain must not queue behind. */
+    fg_write_arrived();
+    pthread_mutex_lock(&g_io_lock);
+    rc = commit_wctx_locked(c);
+    pthread_mutex_unlock(&g_io_lock);
+    return rc;
 }
 
 static int invf_flush(const char *path, struct fuse_file_info *fi)
@@ -4501,6 +4475,79 @@ static int invf_ioctl(const char *path, int cmd, void *arg,
     }
 }
 
+static ssize_t invf_copy_file_range(const char *path_in,
+                                    struct fuse_file_info *fi_in,
+                                    off_t offset_in,
+                                    const char *path_out,
+                                    struct fuse_file_info *fi_out,
+                                    off_t offset_out,
+                                    size_t size, int flags)
+{
+    wctx *ci = fi_in ? (wctx *)(uintptr_t)fi_in->fh : NULL;
+    wctx *co = fi_out ? (wctx *)(uintptr_t)fi_out->fh : NULL;
+    const char *src_name = (ci && ci->name[0]) ? ci->name :
+                           (path_in && path_in[0] == '/' ? path_in + 1 : path_in);
+    const char *dst_name = (co && co->name[0]) ? co->name :
+                           (path_out && path_out[0] == '/' ? path_out + 1 : path_out);
+    wctx *d;
+    ssize_t copied;
+
+    if (flags != 0 || offset_in < 0 || offset_out < 0)
+        return -EINVAL;
+    if (!src_name || !src_name[0] || !dst_name || !dst_name[0])
+        return -ENOENT;
+    if ((path_in && fuse_path_too_long(path_in)) ||
+        (path_out && fuse_path_too_long(path_out)))
+        return -ENAMETOOLONG;
+    if (fuse_reserved_name(path_out))
+        return -EINVAL;
+    if (!vol_write_enabled(g_vol))
+        return -EROFS;
+
+    fg_write_arrived();
+    pthread_mutex_lock(&g_io_lock);
+    if (!g_vol) {
+        pthread_mutex_unlock(&g_io_lock);
+        return -EIO;
+    }
+    if (vol_io_latched(g_vol)) {
+        pthread_mutex_unlock(&g_io_lock);
+        return -EIO;
+    }
+
+    while ((d = dirty_find_locked(src_name)) != NULL) {
+        int crc = commit_wctx_locked(d);
+        if (crc != 0) {
+            pthread_mutex_unlock(&g_io_lock);
+            return crc;
+        }
+    }
+    while ((d = dirty_find_locked(dst_name)) != NULL) {
+        int crc = commit_wctx_locked(d);
+        if (crc != 0) {
+            pthread_mutex_unlock(&g_io_lock);
+            return crc;
+        }
+    }
+    if (co && co->ws) {
+        int crc = commit_wctx_locked(co);
+        if (crc != 0) {
+            pthread_mutex_unlock(&g_io_lock);
+            return crc;
+        }
+    }
+
+    copied = vol_clone_range(g_vol, src_name, (uint64_t)offset_in,
+                             dst_name, (uint64_t)offset_out, size);
+    if (copied >= 0) {
+        if (co && co->strip_suid)
+            strip_suid_on_vol_locked(dst_name);
+        table_sync_one_locked(dst_name);
+    }
+    pthread_mutex_unlock(&g_io_lock);
+    return copied;
+}
+
 /* Negotiate transport features (WP17). Splice moves read payload
  * /dev/fuse -> page cache without a userspace copy; async_read keeps
  * kernel readahead concurrent (libfuse default, stated explicitly).
@@ -4575,6 +4622,7 @@ static const struct fuse_operations invf_ops = {
     .removexattr = invf_removexattr,
     .fallocate = invf_fallocate,
     .ioctl = invf_ioctl,
+    .copy_file_range = invf_copy_file_range,
     .destroy = invf_destroy,
 };
 

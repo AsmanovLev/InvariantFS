@@ -288,6 +288,12 @@ int  vol_unlink_name(invfs_volume *v, const char *name);
    exists: append the new record, then tombstone the old one */
 uint64_t vol_replace_file(invfs_volume *v, const char *name,
                           const uint8_t *data, size_t len);
+/* Clone/reflink a whole file or range within the volume without copying
+ * uncompressed payloads when possible. Returns 0 on success, negative errno
+ * on failure (-ENOENT, -EISDIR, -EROFS, -EINVAL, -ENOSPC, -EOPNOTSUPP, -EIO). */
+int  vol_reflink_file(invfs_volume *v, const char *src, const char *dst);
+ssize_t vol_clone_range(invfs_volume *v, const char *src, uint64_t off_in,
+                        const char *dst, uint64_t off_out, size_t len);
 /* rename a file (with its "name!..." transcode siblings) or a directory
    (whole "dir/" prefix). 0 = ok, -1 = ENOENT/EINVAL, -2 = EEXIST, -3 = ENOSPC */
 int  vol_rename(invfs_volume *v, const char *from, const char *to);

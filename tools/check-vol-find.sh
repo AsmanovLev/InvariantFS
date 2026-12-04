@@ -64,15 +64,15 @@ src/cli/crc32c_test.c:413:ACTS  # LEG 5: as :364, on the cross-machine reopen, w
 src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
 src/cli/fuse_fs.c:1841:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
 src/cli/fuse_fs.c:2153:SKIP
-src/cli/fuse_fs.c:3314:SKIP   # close stamp: re-read the row so a chmod during the open survives it
-src/cli/fuse_fs.c:3329:SKIP
-src/cli/fuse_fs.c:3556:SKIP
-src/cli/fuse_fs.c:3628:SKIP
-src/cli/fuse_fs.c:3965:SKIP
-src/cli/fuse_fs.c:4201:SKIP
-src/cli/fuse_fs.c:4289:SKIP
-src/cli/fuse_fs.c:4324:SKIP
-src/cli/fuse_fs.c:4355:SKIP
+src/cli/fuse_fs.c:3275:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3290:SKIP
+src/cli/fuse_fs.c:3530:SKIP
+src/cli/fuse_fs.c:3602:SKIP
+src/cli/fuse_fs.c:3939:SKIP
+src/cli/fuse_fs.c:4175:SKIP
+src/cli/fuse_fs.c:4263:SKIP
+src/cli/fuse_fs.c:4298:SKIP
+src/cli/fuse_fs.c:4329:SKIP
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP
@@ -155,8 +155,8 @@ src/core/vol_sweep.c:280:SKIP
 src/core/vol_sweep.c:613:ACTS
 src/core/vol_sweep.c:633:ACTS
 src/core/vol_sweep.c:685:ACTS   # WP620 two-way PNG branch: either lane sibling present keeps its codec (a miss runs the lane for the knob's codec)
-src/core/vol_sweep.c:2000:SKIP
-src/core/vol_sweep.c:2079:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
+src/core/vol_sweep.c:2040:SKIP
+src/core/vol_sweep.c:2119:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
 src/core/vol_textzone.c:808:SKIP
 src/core/vol_tier.c:304:SKIP
 src/core/volume.c:1283:SKIP   # reserve scan: direct .ivpack file lookup

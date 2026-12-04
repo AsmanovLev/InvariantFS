@@ -3220,17 +3220,103 @@ typedef struct { invfs_volume *v; } pba_ref_ensure_ctx;
 
 
 
+static int pba_ref_charge_recipe(invfs_volume *v, uint64_t inode_id,
+                                 const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                 unsigned depth)
+{
+    uint8_t *blob = NULL;
+    size_t blen = 0;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    const uint8_t *chld = NULL;
+    uint32_t n_chld = 0;
+    size_t n_ents = 0, i, k;
+    uint64_t *seen = NULL;
+    size_t seen_cap = 0;
+
+    if (depth > INVFS_AST_CHILD_DEPTH_MAX) {
+        fprintf(stderr, "pba_ref: inode %llu's recipe tree exceeds depth limit\n",
+                (unsigned long long)inode_id);
+        return -1;
+    }
+    if (vol_recipe_load(v, addr, &blob, &blen) != 0 || !blob) {
+        fprintf(stderr, "pba_ref: inode %llu's recipe blob does not load; "
+                "the reference map cannot be built exact, so no block will be "
+                "freed through it this session\n",
+                (unsigned long long)inode_id);
+        return -1;
+    }
+    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &n_ents) != 0 || !ents ||
+        vol_ast_recipe_children(blob, blen, &ah, &chld, &n_chld) != 0) {
+        fprintf(stderr, "pba_ref: inode %llu's recipe blob does not parse; "
+                "the reference map cannot be built exact, so no block will be "
+                "freed through it this session\n",
+                (unsigned long long)inode_id);
+        vol_ast_recipe_parsed_free(&ah, ents);
+        free(blob);
+        return -1;
+    }
+    if (n_ents > 64) {
+        seen_cap = 128;
+        while (seen_cap < n_ents * 2) seen_cap *= 2;
+        seen = (uint64_t *)calloc(seen_cap, sizeof(*seen));
+        if (!seen) {
+            vol_ast_recipe_parsed_free(&ah, ents);
+            free(blob);
+            return -1;
+        }
+    }
+    for (i = 0; i < n_ents; i++) {
+        uint64_t pba = ents[i].pba;
+        int dup = 0;
+
+        if (ents[i].algo == INVFS_ALGO_CHILD) {
+            if (!chld || ents[i].block_id >= n_chld ||
+                pba_ref_charge_recipe(v, inode_id,
+                    chld + (size_t)ents[i].block_id * sizeof(invfs_ast_child_ref),
+                    depth + 1) != 0) {
+                free(seen);
+                vol_ast_recipe_parsed_free(&ah, ents);
+                free(blob);
+                return -1;
+            }
+            continue;
+        }
+        if (ents[i].zone == INVFS_ZONE_TEXT || !pba)
+            continue;
+        /* Intra-recipe deduplication matches free_recipe_level() and
+         * charge_recipe_refs(): one refcount per distinct PBA per level. */
+        if (seen) {
+            size_t h = (size_t)((pba * 11400714819323198485ull) & (seen_cap - 1));
+            while (seen[h]) {
+                if (seen[h] == pba) { dup = 1; break; }
+                h = (h + 1) & (seen_cap - 1);
+            }
+            if (!dup) seen[h] = pba;
+        } else {
+            for (k = 0; k < i; k++) {
+                if (ents[k].algo != INVFS_ALGO_CHILD &&
+                    ents[k].zone != INVFS_ZONE_TEXT && ents[k].pba == pba) {
+                    dup = 1;
+                    break;
+                }
+            }
+        }
+        if (!dup)
+            pba_ref_modify(v, pba, +1);
+    }
+    free(seen);
+    vol_ast_recipe_parsed_free(&ah, ents);
+    free(blob);
+    return 0;
+}
+
 static int pba_ref_walk_cb(void *ctx_, const char *path, uint64_t inode_id,
                               uint32_t type, uint64_t size, int64_t mtime)
 {
     pba_ref_ensure_ctx *c = (pba_ref_ensure_ctx *)ctx_;
     invfs_volume *v = c->v;
     invfs_inode in;
-    uint8_t *blob = NULL;
-    size_t blen = 0;
-    invfs_ast_hdr ah;
-    const invfs_ast_block_entry *ents = NULL;
-    size_t n_ents = 0, i;
     (void)path; (void)size; (void)mtime;
 
     if (type == INVFS_ITYP_DIR || !inode_id) return 0;
@@ -3256,44 +3342,6 @@ static int pba_ref_walk_cb(void *ctx_, const char *path, uint64_t inode_id,
      * above the parse, after the load, so the shape of this function
      * stays "load, then decide" like every sibling reader. */
     if (invfs_inode_content_is_raw_blob(type)) return 0;
-    /* ---- below here, an unreadable row is NOT a row with no references ----
-     *
-     * Everything above this line is a statement about the inode: a
-     * directory, an owner record, a symlink. All of them are TRUE statements,
-     * and a return of 0 is the walk's "I have nothing to add".
-     *
-     * Everything from here on is a statement about whether this build can
-     * be trusted, and a return of 0 there is a lie with a body count behind
-     * it. This map is the SOLE gate on every data-block free
-     * (vol_free_recipe_blocks :179, the write commit's retire loop
-     * vol_write.c:860, the sweep remap vol_sweep.c:1418, dedupe's loser
-     * retire vol_dedupe.c:275), so a live reference the map does not hold is
-     * a block that gets freed while a live recipe still names it -- silent,
-     * cross-file, and invisible to invf-verify --deep, which checks
-     * readability and length and cannot see that an invfs_ast_block_entry
-     * carries a pba rather than a content hash.
-     *
-     *   two files share pba X   (a correct map says 2)
-     *   B's row is unreadable   (this used to `return 0`)
-     *   B is unlinked           (the -1 takes the count to 0)
-     *   X is FREED              -- while A still names it
-     *
-     * So each of these is a non-zero return: it aborts walk_dir, and
-     * pba_ref_ensure below throws the whole partial map away rather than
-     * declaring it exact. Non-zero is not "skip this inode" -- a skip is
-     * precisely the bug.
-     *
-     * The cost is named here because it is the thing a reviewer should
-     * check the shape against. A quarantined b+ tree range reads EIO for
-     * every key inside it (AGENTS.md 2.6), so a volume in that state can no
-     * longer build this map, and with no map every data-block free is
-     * refused: the volume leaks rather than frees wrong. That is the correct
-     * trade -- the alternative is the chain above -- and it is the same one
-     * the map already makes for a missing entry (pba_ref_count returns 2,
-     * "unknown: never free"), so no new state and no new policy: a build
-     * that could not see everything lands in the state a build that has not
-     * run yet is already in.
-     */
     {
         int grc = vol_inode_get(v, inode_id, &in);
         if (grc != 1) {
@@ -3305,38 +3353,7 @@ static int pba_ref_walk_cb(void *ctx_, const char *path, uint64_t inode_id,
         }
     }
     if (in.size == 0) return 0;
-    /* A RECIPE BLOB is the same question asked one step further down, and
-     * skipping one is the SAME wrong free by a different route: the row is
-     * live and names its segments, so their pbas must be counted, and a blob
-     * that will not load contributes nothing. Nothing distinguishes "this
-     * blob is gone" from "these blocks are free" at the gate. The restore
-     * side of the savepoint already refuses on exactly this condition
-     * (spn_data_check_ino, src/core/vol_spt0.c:1182-1187), which is the
-     * proof that the two ends are supposed to agree and that this one did
-     * not. */
-    if (vol_recipe_load(v, in.recipe_addr, &blob, &blen) != 0 || !blob) {
-        fprintf(stderr, "pba_ref: inode %llu's recipe blob does not load; "
-                "the reference map cannot be built exact, so no block will be "
-                "freed through it this session\n",
-                (unsigned long long)inode_id);
-        return -1;
-    }
-    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &n_ents) != 0 || !ents) {
-        fprintf(stderr, "pba_ref: inode %llu's recipe blob does not parse; "
-                "the reference map cannot be built exact, so no block will be "
-                "freed through it this session\n",
-                (unsigned long long)inode_id);
-        free(blob);
-        return -1;
-    }
-    for (i = 0; i < n_ents; i++) {
-        if (ents[i].zone != INVFS_ZONE_TEXT && ents[i].pba) {
-            pba_ref_modify(v, ents[i].pba, +1);
-        }
-    }
-    vol_ast_recipe_parsed_free(&ah, ents);
-    free(blob);
-    return 0;
+    return pba_ref_charge_recipe(v, inode_id, in.recipe_addr, 0);
 }
 
 /* The body, called with g_pba_ref_mu held (see pba_ref_modify_locked for why

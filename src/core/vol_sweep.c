@@ -1371,6 +1371,45 @@ static int vol_sweep_one_impl(invfs_volume *v, uint64_t inode_id,
         return 0;               /* nothing to drain: skip */
     if (in.type != 0 && in.type != INVFS_ITYP_REG)
         return 0;               /* only regular files are drained: skip */
+    {
+        /* Hybrid recipes (e.g. RAW+SHADOW from invf-concat) mix per-segment
+         * RAW and SHADOW entries: preserve existing SHADOW/TEXT entries and
+         * sweep only the remaining RAW segments in the n_ents > 1 loop. */
+        static const uint8_t zero_addr[INVFS_RECIPE_ADDR_LEN] = {0};
+        int has_raw = 0, has_nonraw = 0, all_seg = 1;
+        if (memcmp(in.recipe_addr, zero_addr, sizeof zero_addr) == 0)
+            return 0;
+        uint8_t *zblob = NULL;
+        size_t zblen = 0;
+        invfs_ast_hdr zah;
+        const invfs_ast_block_entry *zents = NULL;
+        size_t zn = 0, zi;
+        if (vol_recipe_load(v, in.recipe_addr, &zblob, &zblen) == 0 && zblob) {
+            if (vol_ast_recipe_parse(zblob, zblen, &zah, &zents, &zn) == 0 &&
+                zents && zn > 0) {
+                if (zah.num_children != 0) all_seg = 0;
+                for (zi = 0; zi < zn; zi++) {
+                    if (zents[zi].zone == INVFS_ZONE_RAW) has_raw = 1;
+                    else has_nonraw = 1;
+                    if (zents[zi].zone != INVFS_ZONE_TEXT &&
+                        zents[zi].algo != INVFS_ALGO_NONE &&
+                        zents[zi].algo != INVFS_ALGO_LZ4 &&
+                        zents[zi].algo != INVFS_ALGO_ZSTD)
+                        all_seg = 0;
+                }
+            } else {
+                has_raw = 1;
+            }
+            vol_ast_recipe_parsed_free(&zah, zents);
+            free(zblob);
+        } else {
+            has_raw = 1;
+        }
+        if (!has_raw)
+            return 0;
+        if (has_nonraw && all_seg)
+            goto hybrid_segment_sweep;
+    }
     fz = vol_inode_first_zone(v, inode_id);
     if (fz != INVFS_ZONE_RAW)
         return 0;               /* already blob-stored; unreadable: skip */
@@ -1457,6 +1496,7 @@ static int vol_sweep_one_impl(invfs_volume *v, uint64_t inode_id,
         }
     }
 
+hybrid_segment_sweep:;
     uint8_t *blob = NULL;
     size_t blen = 0;
     invfs_ast_hdr ah;

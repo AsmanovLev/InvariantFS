@@ -137,7 +137,7 @@ FUSE_DAEMON_LIBS := $(FUSE_LIBS)
 endif
 
 CORE    := volume vol_format vol_cpack vol_cpack_hostio helper_exec ivpack_loader tool_scratch vol_plugin_client vol_plugin_inproc pack_sig vol_png vol_seal vol_repair \
-           vol_resize vol_fsck vol_crash vol_exer vol_dedupe vol_recshare vol_textzone vol_cut \
+           vol_resize vol_fsck vol_crash vol_exer vol_dedupe vol_recshare vol_reflink vol_textzone vol_cut \
             vol_heat vol_sweep vol_migrate vol_read vol_write vol_records vol_ast \
             vol_dirs vol_tier vol_meta_merge vol_metabuf vol_btree vol_delta \
             vol_fold vol_reclaim vol_spt0 vol_anchor vol_walk \
@@ -272,7 +272,7 @@ FRB_T := $(CURDIR)/build/frbtest
 HD_T := $(CURDIR)/build/hdtest
 
 TOOLS   := invf-mkfs invf-verify invf-fsck invf-cp invf-cat invf-ls invf-stat \
-           invf-zip invf-fuse invf-import invf-convert invf-sweep \
+           invf-zip invf-fuse invf-import invf-convert invf-sweep invf-concat \
            invf-stats invf-verbatim invf-reconsolidate invf-resize invf-rollback invf-pack invf-absorb \
            invf-vnode invf-plugin-host
 
@@ -351,7 +351,7 @@ $(OUT)/invf-$(1): $$(OBJ)/$(1).o $$($(1)_EXTRA) $(CORE_O) | $(OUT)
 endef
 
 # CLI tools (main in src/cli/<name>.c)
-CLI_MAINS := verify fsck cp cat ls why dedupe_sim arctest blkio_test resize \
+CLI_MAINS := verify fsck cp cat concat ls why dedupe_sim arctest blkio_test resize \
              metabuf_test btree_test btree_repair_test vnode overlay_test fold_test concurrency_test \
              sweep_test sweep_orig_len_test sweep_collect_test symlink_test large_file_test dedupe_test deflate_repro_test window_test \
              read_parallel_bitexact_test arc_concurrency_test \
@@ -372,7 +372,7 @@ CLI_MAINS := verify fsck cp cat ls why dedupe_sim arctest blkio_test resize \
 table_sync_evict_test write_create_path_test tz_registry_test \
 otrunc_test sib_walk_test chmod_acl_write_test bang_name_test sweep_bang_test \
 read_named_test sweep_report_bang_test sweep_tree_bang_test \
-crc32c_test handler_doom_test
+crc32c_test handler_doom_test concat_reflink_test
 # WP-ABSORB: mkfs is the only tool that links the absorb module (a niche
 # in-place adoption; see src/cli/absorb.h). It is defined explicitly rather than
 # from CLI_MAINS, and the extra object travels in mkfs_EXTRA so the shared rule
@@ -1012,6 +1012,7 @@ TEST_SHARD_DEPS = helpers $(TEST_BINS) $(OUT)/invf-arctest $(OUT)/invf-blkio_tes
       $(OUT)/invf-arc-conc-tsan $(OUT)/invf-arc-conc-asan \
       $(OUT)/invf-gz_header_test \
       $(OUT)/invf-ivpack_packs_test $(OUT)/invf-mkfs $(OUT)/invf-cp \
+      $(OUT)/invf-concat $(OUT)/invf-concat_reflink_test \
       $(OUT)/invf-sweep $(OUT)/invf-fsck $(OUT)/invf-plugin-host \
       plugin-so helpers $(CORE_OBJS_FILE) all
 
@@ -1702,6 +1703,8 @@ test-shard-4: $(TEST_SHARD_DEPS) test-shard-check plugin-so
 # WP625: in-process loader trust matrix (opt-in/origin/signature gates +
 # hostile-.so probe legs + estimate routing). Fixture dirs under argv /tmp.
 	$(TESTENV) $(TESTISO) $(OUT)/invf-dlopen_trust_test /tmp
+	$(TESTENV) $(TESTISO) $(OUT)/invf-concat_reflink_test /tmp
+	$(TESTENV) $(TESTISO) bash tools/test-reflink-concat.sh
 	$(TESTENV) $(TESTISO) bash tools/test-sweep-ui.sh
 	$(TESTENV) $(TESTISO) bash tools/lint-test-heredocs.sh
 	$(TESTENV) bash tools/check-repo-hygiene.sh
