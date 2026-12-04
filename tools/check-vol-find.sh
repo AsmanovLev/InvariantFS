@@ -79,9 +79,9 @@ src/cli/ls.c:121:SKIP
 src/cli/ls.c:135:SKIP
 src/cli/otrunc_test.c:568:SKIP   # calibration: the armed lookup IS the assertion
 src/cli/otrunc_test.c:572:SKIP   # calibration: the armed lookup IS the assertion
-src/cli/pack.c:2906:SKIP   # list --volume: unreadable manifest skips the pack row
-src/cli/pack.c:2939:SKIP   # list --volume: absent source marker just shows no [ivpack]/[raw]/[local] tag
-src/cli/pack.c:3508:ACTS   # install --volume: present manifest refuses the duplicate (needs -y)
+src/cli/pack.c:2919:SKIP   # list --volume: unreadable manifest skips the pack row
+src/cli/pack.c:2952:SKIP   # list --volume: absent source marker just shows no [ivpack]/[raw]/[local] tag
+src/cli/pack.c:3535:ACTS   # install --volume: present manifest refuses the duplicate (needs -y)
 src/cli/read_named_test.c:254:SKIP   # setup: whether a name resolves IS the measurement -- same shape as bang_name_test.c:146
 src/cli/read_named_test.c:258:SKIP   # setup: THE precondition of LEG A. The exact name must resolve, or the leg is not testing shadowing but absence
 src/cli/read_named_test.c:305:SKIP   # LEG B setup: the exact name must be GONE, or the control is not a control

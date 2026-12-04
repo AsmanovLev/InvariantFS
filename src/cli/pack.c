@@ -1944,7 +1944,7 @@ static int repo_fetch_tarball(const reg_pack *best, pack_repo *raw,
  *
  * Layout contract (registry/docs/IVPACK-RELEASES.md):
  * <name>-<version>.ivpack (zip -0 -X) containing manifest, sha256,
- * lib/<name>.so (iff the pack has one) and bin/* at the archive root.
+ * lib/<name>.so (iff the pack has one) and bin/ helpers at the archive root.
  * The archive root becomes the staged pack dir: manifest + bin/ live
  * (the engine uses them today), lib/ is laid out beside them, verified
  * but dormant. The bundle's sha256 file is transport, dropped before
@@ -1956,6 +1956,165 @@ static int repo_fetch_tarball(const reg_pack *best, pack_repo *raw,
  * refusal (corrupt/tampered bundle, unzip absent (*missing set)). A
  * bundle that downloaded whole but fails verification NEVER falls back:
  * that is tampering, not absence. */
+/* Verify every file in an unpacked .ivpack tree against its own `sha256`
+ * listing and check that no unlisted or non-regular files exist. When
+ * `require_sha256` is 0 and `sha256` is absent, returns 0 with
+ * `*has_sha256_out = 0`; otherwise verifies and sets `*has_sha256_out = 1`
+ * and `shpath_out`. Returns -1 on refusal. */
+static int verify_ivpack_sha256_tree(const char *dl, const char *label,
+                                     int require_sha256, int *has_sha256_out,
+                                     int *bfiles_out,
+                                     char *shpath_out, size_t shcap)
+{
+    char shpath[MAX_PATH];
+    struct stat sst;
+    char *shtext = NULL, *save = NULL, *line;
+    size_t shlen = 0;
+    char (*brels)[256] = NULL;
+    int nbrels = 0, bfiles = 0;
+    extras_ctx cx;
+    int rc;
+
+    if (has_sha256_out)
+        *has_sha256_out = 0;
+    if (bfiles_out)
+        *bfiles_out = 0;
+    if (shpath_out && shcap)
+        shpath_out[0] = 0;
+    if (snprintf(shpath, sizeof shpath, "%s/sha256",
+                 dl) >= (int)sizeof shpath) {
+        fprintf(stderr, "invf-pack: scratch path too long\n");
+        return -1;
+    }
+    if (lstat(shpath, &sst) != 0) {
+        if (!require_sha256 && errno == ENOENT)
+            return 0;
+        fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle %s "
+                "has no sha256 listing (tampered pack?)\n", label);
+        return -1;
+    }
+    if (!S_ISREG(sst.st_mode)) {
+        fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle %s "
+                "has non-regular sha256 (tampered pack?)\n", label);
+        return -1;
+    }
+    shtext = pack_read_file(shpath, &shlen);
+    if (!shtext) {
+        fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle %s "
+                "has unreadable sha256 listing (tampered pack?)\n", label);
+        return -1;
+    }
+    brels = (char (*)[256])malloc(sizeof *brels * MAX_REL_FILES);
+    if (!brels) {
+        fprintf(stderr, "invf-pack: out of memory\n");
+        free(shtext);
+        return -1;
+    }
+    for (line = strtok_r(shtext, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char expect[128], rel[256], dest[MAX_PATH];
+        char got[65];
+        char *sp;
+        struct stat st;
+        while (*line == ' ' || *line == '\t')
+            line++;
+        if (!*line || *line == '#')
+            continue;
+        if (sscanf(line, "%127s", expect) != 1)
+            continue;
+        sp = strstr(line, "  ");
+        if (!sp)
+            sp = strchr(line, ' ');
+        if (!sp)
+            continue;
+        sp++;
+        while (*sp == ' ')
+            sp++;
+        snprintf(rel, sizeof rel, "%s", sp);
+        {
+            char *e2 = rel + strlen(rel);
+            while (e2 > rel && (e2[-1] == '\r' || e2[-1] == ' '))
+                *--e2 = 0;
+        }
+        if (strcmp(rel, "sha256") == 0)
+            continue; /* the listing itself: transport, not content */
+        if (!rel[0] || zip_entry_ok(rel) != 0) {
+            fprintf(stderr, "invf-pack: bad path in .ivpack sha256 "
+                    "listing: %s\n", rel);
+            free(shtext);
+            free(brels);
+            return -1;
+        }
+        if (!hex64_ok(expect)) {
+            fprintf(stderr, "invf-pack: bad sha256 line for %s\n", rel);
+            free(shtext);
+            free(brels);
+            return -1;
+        }
+        if (snprintf(dest, sizeof dest, "%s/%s", dl,
+                     rel) >= (int)sizeof dest) {
+            fprintf(stderr, "invf-pack: path too long: %s\n", rel);
+            free(shtext);
+            free(brels);
+            return -1;
+        }
+        if (lstat(dest, &st) != 0 || !S_ISREG(st.st_mode)) {
+            fprintf(stderr, "invf-pack: REFUSED: %s/%s is missing "
+                    "from the .ivpack bundle (tampered pack?)\n", label, rel);
+            free(shtext);
+            free(brels);
+            return -1;
+        }
+        if (r256_file(dest, got) != 0 || strcasecmp(expect, got) != 0) {
+            fprintf(stderr, "invf-pack: REFUSED: sha256 mismatch for "
+                    "%s/%s (tampered pack?)\n", label, rel);
+            free(shtext);
+            free(brels);
+            return -1;
+        }
+        if (nbrels < MAX_REL_FILES)
+            snprintf(brels[nbrels++], sizeof brels[0], "%s", rel);
+        bfiles++;
+    }
+    free(shtext);
+    if (bfiles == 0) {
+        fprintf(stderr, "invf-pack: REFUSED: empty sha256 listing in "
+                ".ivpack bundle %s (nothing verified)\n", label);
+        free(brels);
+        return -1;
+    }
+    cx.rels = (const char (*)[256])brels;
+    cx.nrels = nbrels;
+    cx.rootlen = strlen(dl) + 1;
+    cx.badrel[0] = 0;
+    cx.nonregular = 0;
+    rc = extras_walk(dl, &cx);
+    free(brels);
+    if (rc == -2) {
+        if (cx.nonregular)
+            fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle %s "
+                    "carries a non-regular file %s (tampered pack?)\n",
+                    label, cx.badrel);
+        else
+            fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle %s "
+                    "carries unlisted file %s (tampered pack?)\n",
+                    label, cx.badrel);
+        return -1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "invf-pack: cannot scan unpacked .ivpack %s\n",
+                label);
+        return -1;
+    }
+    if (has_sha256_out)
+        *has_sha256_out = 1;
+    if (bfiles_out)
+        *bfiles_out = bfiles;
+    if (shpath_out && shcap)
+        snprintf(shpath_out, shcap, "%s", shpath);
+    return 0;
+}
+
 static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
                              const char *repo_spec, const fetch_opts *o,
                              char *src_out, size_t src_cap,
@@ -1966,16 +2125,12 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
     char tag[128];
     char asset[320];
     char asset_rel[640];
+    char label[256];
     pack_repo ar;
     const char *custom;
     char scratch[MAX_PATH], staged[MAX_PATH], dl[MAX_PATH];
     char zbpath[MAX_PATH], shpath[MAX_PATH];
-    char *shtext = NULL;
-    size_t shlen = 0;
-    char *save = NULL, *line;
-    char (*brels)[256] = NULL;
-    int nbrels = 0, bfiles = 0;
-    int miss = 0;
+    int bfiles = 0, miss = 0;
     int defer_manifest_sig = 0;
     src_out[0] = 0;
     stage_top_out[0] = 0;
@@ -2149,155 +2304,13 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
         }
     }
     /* the bundle's own sha256 covers every other entry: verify first */
-    if (snprintf(shpath, sizeof shpath, "%s/sha256",
-                 dl) >= (int)sizeof shpath) {
-        fprintf(stderr, "invf-pack: scratch path too long\n");
+    snprintf(label, sizeof label, "%s %s", best->name, best->version);
+    if (verify_ivpack_sha256_tree(dl, label, 1, NULL, &bfiles, shpath,
+                                    sizeof shpath) != 0) {
         rmtree(scratch);
         stage_top_out[0] = 0;
         return -1;
     }
-    shtext = pack_read_file(shpath, &shlen);
-    if (!shtext) {
-        fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle for %s %s "
-                "has no sha256 listing (tampered pack?)\n", best->name,
-                best->version);
-        rmtree(scratch);
-        stage_top_out[0] = 0;
-        return -1;
-    }
-    brels = (char (*)[256])malloc(sizeof *brels * MAX_REL_FILES);
-    if (!brels) {
-        fprintf(stderr, "invf-pack: out of memory\n");
-        free(shtext);
-        rmtree(scratch);
-        stage_top_out[0] = 0;
-        return -1;
-    }
-    for (line = strtok_r(shtext, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        char expect[128], rel[256], dest[MAX_PATH];
-        char got[65];
-        char *sp;
-        struct stat st;
-        while (*line == ' ' || *line == '\t')
-            line++;
-        if (!*line || *line == '#')
-            continue;
-        if (sscanf(line, "%127s", expect) != 1)
-            continue;
-        sp = strstr(line, "  ");
-        if (!sp)
-            sp = strchr(line, ' ');
-        if (!sp)
-            continue;
-        sp++;
-        while (*sp == ' ')
-            sp++;
-        snprintf(rel, sizeof rel, "%s", sp);
-        {
-            char *e2 = rel + strlen(rel);
-            while (e2 > rel && (e2[-1] == '\r' || e2[-1] == ' '))
-                *--e2 = 0;
-        }
-        if (strcmp(rel, "sha256") == 0)
-            continue; /* the listing itself: transport, not content */
-        if (!rel[0] || zip_entry_ok(rel) != 0) {
-            fprintf(stderr, "invf-pack: bad path in .ivpack sha256 "
-                    "listing: %s\n", rel);
-            free(shtext);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (!hex64_ok(expect)) {
-            fprintf(stderr, "invf-pack: bad sha256 line for %s\n", rel);
-            free(shtext);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (snprintf(dest, sizeof dest, "%s/%s", dl,
-                     rel) >= (int)sizeof dest) {
-            fprintf(stderr, "invf-pack: path too long: %s\n", rel);
-            free(shtext);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (lstat(dest, &st) != 0 || !S_ISREG(st.st_mode)) {
-            fprintf(stderr, "invf-pack: REFUSED: %s %s/%s is missing "
-                    "from the .ivpack bundle (tampered pack?)\n",
-                    best->name, best->version, rel);
-            free(shtext);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (r256_file(dest, got) != 0 ||
-            strcasecmp(expect, got) != 0) {
-            fprintf(stderr, "invf-pack: REFUSED: sha256 mismatch for "
-                    "%s %s/%s (tampered pack?)\n", best->name,
-                    best->version, rel);
-            free(shtext);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (nbrels < MAX_REL_FILES)
-            snprintf(brels[nbrels++], sizeof brels[0], "%s", rel);
-        bfiles++;
-    }
-    free(shtext);
-    if (bfiles == 0) {
-        fprintf(stderr, "invf-pack: REFUSED: empty sha256 listing in "
-                ".ivpack bundle for '%s' (nothing verified)\n", best->name);
-        free(brels);
-        rmtree(scratch);
-        stage_top_out[0] = 0;
-        return -1;
-    }
-    /* the bundle must carry exactly the listed set: anything extra
-     * (or any symlink/special file) refuses, same class as a mismatch. */
-    {
-        extras_ctx cx;
-        int rc;
-        cx.rels = (const char (*)[256])brels;
-        cx.nrels = nbrels;
-        cx.rootlen = strlen(dl) + 1;
-        cx.badrel[0] = 0;
-        cx.nonregular = 0;
-        rc = extras_walk(dl, &cx);
-        if (rc == -2) {
-            if (cx.nonregular)
-                fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle "
-                        "for %s %s carries a non-regular file %s "
-                        "(tampered pack?)\n", best->name, best->version,
-                        cx.badrel);
-            else
-                fprintf(stderr, "invf-pack: REFUSED: .ivpack bundle "
-                        "for %s %s carries unlisted file %s (tampered "
-                        "pack?)\n", best->name, best->version,
-                        cx.badrel);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-        if (rc != 0) {
-            fprintf(stderr, "invf-pack: cannot scan unpacked .ivpack "
-                    "for %s %s\n", best->name, best->version);
-            free(brels);
-            rmtree(scratch);
-            stage_top_out[0] = 0;
-            return -1;
-        }
-    }
-    free(brels);
     /* cross-check against the raw-tree listing: every listed file except
      * the listing itself and manifest.sig (v1.1.0 ships none) must be
      * present with an equal hash. A bundle re-hashed by its tamperer
@@ -3252,6 +3265,20 @@ static int stage_local_ivpack(const char *path, char *src_out, size_t src_cap,
         rmtree(scratch);
         stage_top_out[0] = 0;
         return -1;
+    }
+
+    {
+        char shpath[MAX_PATH];
+        int has_sha = 0;
+        if (verify_ivpack_sha256_tree(dl, path, 0, &has_sha, NULL, shpath,
+                                        sizeof shpath) != 0) {
+            rmtree(scratch);
+            stage_top_out[0] = 0;
+            return -1;
+        }
+        /* Transport sha256 must be removed before the WP203 signature gate. */
+        if (has_sha)
+            unlink(shpath);
     }
 
     if (!is_codecpack(dl)) {

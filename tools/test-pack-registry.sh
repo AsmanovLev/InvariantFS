@@ -724,4 +724,32 @@ done
     || fail "leg20: leaked into the host root"
 pass "ivpack fsck OK, host untouched"
 
+echo "== [21] local signed .ivpack file install + tamper refusal =="
+mkdir -p "$WORK/localiv_stage/bin"
+cat > "$WORK/localiv_stage/manifest" <<'EOF'
+name = vxs
+algo = 47
+caps = external
+encode = bin/enc {in} {out}
+decode = bin/dec {in} {out}
+EOF
+printf 'signed-local-001' > "$WORK/localiv_stage/bin/enc"
+printf 'signed-local-002' > "$WORK/localiv_stage/bin/dec"
+chmod 755 "$WORK/localiv_stage/bin/enc" "$WORK/localiv_stage/bin/dec"
+$B/invf-pack sign --key "$WORK/keys/"*.sec "$WORK/localiv_stage" >/dev/null 2>&1 \
+    || fail "leg21: sign failed"
+( cd "$WORK/localiv_stage" && find . -type f ! -name sha256 -print0 | LC_ALL=C sort -z | sed -z 's|^\./||' | xargs -0 sha256sum > sha256 )
+( cd "$WORK/localiv_stage" && zip -0 -X -q -r "$WORK/vxs-signed.ivpack" manifest manifest.sig sha256 bin )
+$B/invf-mkfs "$IMG7" 1 >/dev/null
+$B/invf-pack install --volume "$IMG7" "$WORK/vxs-signed.ivpack" > ivlocal_sig.log 2>&1 \
+    || fail "leg21: local signed .ivpack failed rc=$?"
+grep -q "signature OK" ivlocal_sig.log \
+    || fail "leg21: no signature OK on local signed .ivpack"
+printf 'X' >> "$WORK/localiv_stage/bin/enc"
+( cd "$WORK/localiv_stage" && find . -type f ! -name sha256 -print0 | LC_ALL=C sort -z | sed -z 's|^\./||' | xargs -0 sha256sum > sha256 )
+( cd "$WORK/localiv_stage" && zip -0 -X -q -r "$WORK/vxs-tampered.ivpack" manifest manifest.sig sha256 bin )
+$B/invf-pack install -y --volume "$IMG7" "$WORK/vxs-tampered.ivpack" > ivlocal_tamp.log 2>&1 \
+    && fail "leg21: tampered local signed .ivpack succeeded"
+pass "local signed .ivpack verifies and installs; tampered local refuses"
+
 echo "PASS: pack registry fetch"
