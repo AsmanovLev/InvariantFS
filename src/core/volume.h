@@ -1094,6 +1094,24 @@ const char *vol_pck0_gate_msg(const invfs_volume *v);
    rebuilt the file every time would pass every correctness assertion. */
 void vol_arc_stats(invfs_volume *v, invfs_arc_stats *out);
 
+/* In-memory breakdown of volume-owned metadata bitmaps and index structures.
+ * These bytes are already part of process RSS, reported separately so heap
+ * growth can be attributed between ARC, file-table, and metadata indexes. */
+typedef struct {
+    size_t bitmap_bytes;     /* bitmap + bm_dirty + spn_bitmap + seal_dirty + meta_type_bitmap */
+    size_t pba_ref_bytes;    /* pba_ref open-addressing hash table */
+    size_t delta_idx_bytes;  /* coalescing delta_index (slots + keys + ins_log) */
+    size_t heat_tab_bytes;   /* heat_tab hash table */
+    size_t tier_bytes;       /* tier + rawm sorted arrays */
+    size_t cpack_map_bytes;  /* parsed container map cache */
+    size_t other_meta_bytes; /* meta_mapper + rcache + pending + tz/bz + struct */
+    size_t total_bytes;
+    size_t pba_ref_entries;
+    size_t delta_entries;
+    size_t heat_entries;
+} invfs_mem_stats;
+void vol_mem_stats(invfs_volume *v, invfs_mem_stats *out);
+
 /* Start the pba_ref warmup thread explicitly. vol_open starts it on its own
  * unless INVFS_PBA_WARMUP says otherwise, and the FUSE mount defers it to this
  * call so the thread cannot race the namespace walk that is about to compute the

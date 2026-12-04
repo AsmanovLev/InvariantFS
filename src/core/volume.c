@@ -4229,3 +4229,59 @@ void alloc_state_reset(invfs_volume *v)
                   fclose(df); }
     }
 }
+
+void vol_mem_stats(invfs_volume *v, invfs_mem_stats *out)
+{
+    invfs_mem_stats st;
+    memset(&st, 0, sizeof st);
+    if (!out) return;
+    if (!v) {
+        *out = st;
+        return;
+    }
+    if (v->bitmap)
+        st.bitmap_bytes += (size_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
+    if (v->bm_dirty)
+        st.bitmap_bytes += (size_t)v->bm_dirty_cap;
+    if (v->spn_bitmap)
+        st.bitmap_bytes += (size_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
+    if (v->seal_dirty)
+        st.bitmap_bytes += (size_t)((v->sb.shadow_zone_blocks + 7) / 8);
+    if (v->meta_type_bitmap)
+        st.bitmap_bytes += (size_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
+
+    pba_ref_lock();
+    if (v->pba_ref && v->pba_ref_mask) {
+        st.pba_ref_bytes = (v->pba_ref_mask + 1) * sizeof(*v->pba_ref);
+        st.pba_ref_entries = v->pba_ref_n;
+    }
+    pthread_mutex_unlock(&g_pba_ref_mu);
+
+    st.delta_idx_bytes = vol_delta_mem_bytes(v, &st.delta_entries);
+
+    pthread_mutex_lock(&v->heat_mu);
+    if (v->heat_tab && v->heat_tab_mask) {
+        st.heat_tab_bytes = (v->heat_tab_mask + 1) * sizeof(*v->heat_tab);
+        st.heat_entries = v->heat_tab_n;
+    }
+    pthread_mutex_unlock(&v->heat_mu);
+
+    st.tier_bytes = v->tier_cap * sizeof(*v->tier) +
+                    v->rawm_cap * sizeof(*v->rawm);
+    st.cpack_map_bytes = cpack_map_cache_mem_bytes(v);
+
+    st.other_meta_bytes += sizeof(*v);
+    if (v->meta_mapper)
+        st.other_meta_bytes += (size_t)INVFS_META_EXT_BLOCKS * INVFS_BLOCK_SIZE;
+    st.other_meta_bytes += v->cap_pending * sizeof(*v->pending);
+    st.other_meta_bytes += v->tz_cap * sizeof(*v->tz) +
+                           v->bz_cap * sizeof(*v->bz);
+    pthread_mutex_lock(&v->rc_mu);
+    st.other_meta_bytes += v->rcache[0].len + v->rcache[1].len;
+    pthread_mutex_unlock(&v->rc_mu);
+
+    st.total_bytes = st.bitmap_bytes + st.pba_ref_bytes + st.delta_idx_bytes +
+                     st.heat_tab_bytes + st.tier_bytes + st.cpack_map_bytes +
+                     st.other_meta_bytes;
+    *out = st;
+}
