@@ -30,8 +30,7 @@ MY_PN="invfs-v${MY_RELEASE}-x86_64"
 S="${WORKDIR}"
 
 # Pinned digest of the release artifact, as portage wants it
-# (`make release-sums` prints the pair; the release.yml repin job
-# writes it back automatically after publish).
+# The release workflow sets these from the final archive before publication.
 BLAKE2B="3a1d12686a17000f05c69239c634faff98413d3f7cc3be94852fb9325fac44f5"
 SIZE="2040782"
 
@@ -85,26 +84,17 @@ src_install() {
 
 	local -x DESTDIR="${ED}"
 	local -x PREFIX=/usr
+	local -x SBINDIR=/usr/bin
 	# Gentoo's initramfs generator is dracut; the mkinitcpio hook is Arch's.
 	local -x WITH_SYSTEMD=1
 	local -x WITH_DRACUT=1
 	local -x WITH_MKINITCPIO=0
 	local -x WITH_INITRAMFS_TOOLS=0
 	sh packaging/install.sh || die "packaging/install.sh failed"
-
-	# Timers stay opt-in: Gentoo's systemd convention is to ship them
-	# disabled and let the admin run `systemctl enable --now invfs-sweep.timer`.
-	systemd_dounit invfs-sweep.service invfs-sweep.timer \
-	               invfs-verify.service invfs-verify.timer
 }
 
 pkg_postinst() {
 	elog "InvariantFS ${PV} installed. The sweep/verify timers are DISABLED."
 	elog "Enable the periodic sweep with:  systemctl enable --now invfs-sweep.timer"
 	elog "Verify a volume offline with:     invf-verify --deep <volume.img>"
-}
-
-pkg_prerm() {
-	systemd_dounit invfs-sweep.service invfs-sweep.timer \
-	               invfs-verify.service invfs-verify.timer
 }

@@ -182,6 +182,7 @@ jobs:
           ls assets/
       - name: stage recipes + notes
         run: |
+          sh packaging/pin-release-recipes.sh "$TAG" "assets/invfs-$TAG-x86_64.tar.zst"
           cp packaging/bootstrap.sh assets/
           GENTOO_VER=${TAG#v}
           GENTOO_VER=${GENTOO_VER/-rc/_rc}
@@ -247,23 +248,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          git checkout -- .
-          git pull --rebase origin main
+          git status --short
+          git fetch origin main
+          git reset --hard FETCH_HEAD
           sh packaging/stamp-version.sh "$TAG"
           VER="${TAG#v}"
-          F=$(echo repin-dl/*.tar.zst)
-          SHA=$(sha256sum "$F" | cut -d' ' -f1)
-          B2=$(b2sum -l 256 "$F" | cut -d' ' -f1)
-          SZ=$(wc -c < "$F" | tr -d ' ')
+          sh packaging/pin-release-recipes.sh "$TAG" "repin-dl/invfs-$TAG-x86_64.tar.zst"
           GENTOO_VER=${VER/-rc/_rc}
           EB="packaging/gentoo/invfs-$GENTOO_VER.ebuild"
-          sed -i "s/^sha256sums=(.*)/sha256sums=('$SHA')/" packaging/PKGBUILD
-          sed -i "s/^BLAKE2B=.*/BLAKE2B=\"$B2\"/; s/^SIZE=.*/SIZE=\"$SZ\"/" "$EB"
-          sed -i "s/^checksum=.*/checksum=\"$SHA\"/" packaging/void/template
-          sed -i "s|^sha256sums=.*|sha256sums=\"$SHA  ${F##*/}\"|" packaging/alpine/APKBUILD
           git add src/core/invarifs.h packaging/PKGBUILD "$EB" packaging/void/template packaging/alpine/APKBUILD packaging/invfs.spec packaging/debian/changelog
           git diff --cached --quiet && { echo "repin: already current"; exit 0; }
-          git checkout -- .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "packaging: re-pin $VER hashes and metadata from published artifacts (automated)"
