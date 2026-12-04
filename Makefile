@@ -2021,6 +2021,9 @@ release: unflag all helpers
 	      $(RELEASE_DIR)/packaging/debian/install
 	cp -a tools/codecpacks $(RELEASE_DIR)/tools/codecpacks
 	cp -a tools/sbin $(RELEASE_DIR)/tools/sbin
+	install -m755 tools/mkinitramfs.sh tools/initramfs-init.sh tools/verify-initramfs.sh $(RELEASE_DIR)/tools/
+	install -m755 bin/busybox-static $(RELEASE_DIR)/bin/
+	cd $(RELEASE_DIR)/tools && sed -i 's/\r$$//' mkinitramfs.sh initramfs-init.sh verify-initramfs.sh
 	find $(RELEASE_DIR)/tools/sbin $(RELEASE_DIR)/packaging -type f -exec sed -i 's/\r$$//' {} + 2>/dev/null || true
 	printf '%s\n' '$(RELEASE_VERSION)' > $(RELEASE_DIR)/VERSION
 # owner/mtime pinned so a rebuild of the same tree is byte-identical.

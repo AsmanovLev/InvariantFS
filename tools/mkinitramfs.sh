@@ -9,6 +9,9 @@
 # the same toolset and hand the mounted root to their own switch_root.
 #
 # Output: $INVFS_INITRAMFS_OUT (default vm/initramfs.cpio.gz, gitignored).
+# From an unpacked binary release, run tools/mkinitramfs.sh on the target
+# Linux system. It uses the shipped binaries and copies their runtime
+# libraries and the modules matching the running kernel.
 #
 # Knobs:
 #   INVFS_INITRAMFS_OUT=path   where to write the cpio.gz

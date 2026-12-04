@@ -128,9 +128,9 @@ mount()
 		log_begin_msg "invfs: mounting $dev on $dir"
 		if invf-cat "$dev" /usr/lib/systemd/systemd >/dev/null 2>&1 ||
 		   invf-cat "$dev" /lib/systemd/systemd >/dev/null 2>&1; then
-			mopts="allow_other"
+			mopts="suid,allow_other"
 		else
-			mopts="allow_other,survive_term"
+			mopts="suid,allow_other,survive_term"
 		fi
 		[ -n "${ROOTFLAGS:-}" ] && mopts="$mopts,${ROOTFLAGS}"
 		invf-fuse -o "$mopts" "$dev" "$dir"

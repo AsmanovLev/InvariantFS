@@ -62,9 +62,9 @@ fi
 # WP630: a systemd root must let go on shutdown, never survive_term
 if invf-cat "$rootdev" /usr/lib/systemd/systemd >/dev/null 2>&1 ||
    invf-cat "$rootdev" /lib/systemd/systemd >/dev/null 2>&1; then
-    mopts="allow_other"
+    mopts="suid,allow_other"
 else
-    mopts="allow_other,survive_term"
+    mopts="suid,allow_other,survive_term"
 fi
 if [ "$_mem_kb" -gt 0 ] && [ "$_mem_mb" -lt 1500 ]; then
     case "${rootflags:-}" in

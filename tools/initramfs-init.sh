@@ -310,11 +310,8 @@ if [ "${INVFS_NO_ALLOW_OTHER:-0}" = 1 ] || has_opt invfs.no_allow_other; then
 else
     ALLOW_OTHER="allow_other"
 fi
-FUSE_OPTS="${SURVIVE_TERM}${SURVIVE_TERM:+${ALLOW_OTHER:+,}}${ALLOW_OTHER}"
-# -o with an empty string is not worth the risk on every libfuse build; a
-# no-op token keeps the invocation shape unchanged (only reachable with
-# INVFS_NO_ALLOW_OTHER=1 on a systemd guest).
-[ -n "$FUSE_OPTS" ] || FUSE_OPTS="rw"
+# Honor setuid programs and file capabilities on the system root.
+FUSE_OPTS="suid${SURVIVE_TERM:+,$SURVIVE_TERM}${ALLOW_OTHER:+,$ALLOW_OTHER}"
 
 # Pre-mount check, the way the dracut module has always done it
 # (packaging/dracut/90invfs/invfs-mount.sh:51).  Check-only, warn-only, and the
