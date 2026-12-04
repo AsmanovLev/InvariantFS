@@ -830,12 +830,21 @@ jobs:
           printf '[invfs-local]\nlocation = %s\n' "$OVERLAY" > /etc/portage/repos.conf/invfs-local.conf
           EB="invfs-$PV.ebuild"
           cp "packaging/gentoo/$EB" "$OVERLAY/sys-apps/invfs/"
+          # Re-pin the overlay copy to the HEAD-built tarball and drop the remote
+          # .sigstore SRC_URI so `ebuild manifest` + `emerge` test HEAD distfiles
+          # offline without expecting a published OIDC signature for an untagged commit.
+          HEAD_B2=$(b2sum -l 256 "$ART" | cut -d' ' -f1)
+          HEAD_SZ=$(wc -c < "$ART" | tr -d '[:space:]')
+          sed -i -e "s/^BLAKE2B_256=.*/BLAKE2B_256=\"$HEAD_B2\"/" \
+                 -e "s/^SIZE=.*/SIZE=\"$HEAD_SZ\"/" \
+                 -e '/verify-sig? (/,/)/d' "$OVERLAY/sys-apps/invfs/$EB"
           DIST=$(portageq envvar DISTDIR)
           cp "$ART" "$DIST/"
           cp dist/SHA256SUMS "$DIST/invfs-v${PV/_rc/-rc}-x86_64-SHA256SUMS"
           ( cd "$OVERLAY/sys-apps/invfs" && ebuild "$EB" manifest )
-          mkdir -p /etc/portage/package.accept_keywords
+          mkdir -p /etc/portage/package.accept_keywords /etc/portage/package.use
           echo 'sys-apps/invfs ~amd64' >> /etc/portage/package.accept_keywords/invfs
+          echo 'sys-apps/invfs -verify-sig' >> /etc/portage/package.use/invfs
 
       - name: emerge from the overlay, verify the install
         run: |
@@ -1383,7 +1392,7 @@ jobs:
       - name: dependencies
         run: |
           apk update
-          apk add alpine-sdk zstd sudo bash tar gzip curl file shadow \
+          apk add alpine-sdk coreutils zstd sudo bash tar gzip curl file shadow \
             fuse3-dev zlib-dev zstd-dev make pkgconf git linux-headers
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           adduser -D -G abuild builder
