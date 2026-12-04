@@ -52,7 +52,7 @@ distfiles="
 # $checksum, not the legacy $sha256sums). CI re-pins this to the
 # HEAD-built artifact; the SHA256SUMS provenance chain (dist/SHA256SUMS ->
 # .sig -> author pubkey) is verified by packaging/bootstrap.sh, not fetched.
-checksum="b29601edd2c8765ad8e494a8570f2a131029b1b3b389248a5c5e76348e07748d"
+checksum="bc9814216d4992c09a3b87cd6870fc511d434eb65d530fa88da4b184eca17a36"
 
 do_install() {
 	vmkdir "$PKGDESTDIR"
