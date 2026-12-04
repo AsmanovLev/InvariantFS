@@ -10,12 +10,17 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag or version to build (defaults to latest release pin)"
+        required: false
+        default: 'v0.7.0-rc8'
 
 permissions:
   contents: write
 
 env:
-  TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.6.9' }}
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.7.0-rc8' }}
 
 jobs:
   test-gate:
@@ -32,6 +37,8 @@ jobs:
           sudo apt-get install -y -qq build-essential pkg-config             libfuse3-dev zlib1g-dev libzstd-dev python3 qemu-utils
       - name: build
         run: make -j"$(nproc)"
+      - name: version sync check
+        run: sh packaging/stamp-version.sh --check
       - name: repo hygiene
         run: bash tools/check-repo-hygiene.sh
       - name: unit tests
@@ -254,9 +261,8 @@ jobs:
           sh packaging/stamp-version.sh "$TAG"
           VER="${TAG#v}"
           sh packaging/pin-release-recipes.sh "$TAG" "repin-dl/invfs-$TAG-x86_64.tar.zst"
-          GENTOO_VER=${VER/-rc/_rc}
-          EB="packaging/gentoo/invfs-$GENTOO_VER.ebuild"
-          git add src/core/invarifs.h packaging/PKGBUILD "$EB" packaging/void/template packaging/alpine/APKBUILD packaging/invfs.spec packaging/debian/changelog
+          git add -A packaging/gentoo/
+          git add src/core/invarifs.h packaging/PKGBUILD packaging/void/template packaging/alpine/APKBUILD packaging/invfs.spec packaging/debian/changelog packaging/nix/default.nix .github/workflows/release.yml
           git diff --cached --quiet && { echo "repin: already current"; exit 0; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
