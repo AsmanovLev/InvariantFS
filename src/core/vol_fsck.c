@@ -8,6 +8,7 @@
 #include "vol_reclaim.h"
 #include "vol_spt0.h"
 #include "vol_anchor.h"
+#include <time.h>
 
 
 /* The batch accumulator and the real vol_tz_flush/vol_tz_gc live with the
@@ -1590,6 +1591,37 @@ static void fsck_segment_note(invfs_volume *v, invfs_fsck_report *rep,
     fsck_note(rep, b);
 }
 
+typedef struct {
+    double time;
+    uint64_t reads[2], bytes[2];
+} fsck_io_sample;
+
+static fsck_io_sample fsck_sample_io(const invfs_volume *v)
+{
+    struct timespec ts;
+    fsck_io_sample sample = {0};
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    sample.time = ts.tv_sec + ts.tv_nsec / 1e9;
+    sample.reads[0] = __atomic_load_n(&v->io.n_read, __ATOMIC_RELAXED);
+    sample.bytes[0] = __atomic_load_n(&v->io.b_read, __ATOMIC_RELAXED);
+    sample.reads[1] = __atomic_load_n(&v->io2.n_read, __ATOMIC_RELAXED);
+    sample.bytes[1] = __atomic_load_n(&v->io2.b_read, __ATOMIC_RELAXED);
+    return sample;
+}
+
+static void fsck_trace_io(const char *phase, fsck_io_sample start,
+                          fsck_io_sample end)
+{
+    fprintf(stderr, "[perf-trace] fsck %s: %.3fs "
+                    "dev0_reads=%llu dev0_bytes=%llu dev1_reads=%llu dev1_bytes=%llu\n",
+            phase, end.time - start.time,
+            (unsigned long long)(end.reads[0] - start.reads[0]),
+            (unsigned long long)(end.bytes[0] - start.bytes[0]),
+            (unsigned long long)(end.reads[1] - start.reads[1]),
+            (unsigned long long)(end.bytes[1] - start.bytes[1]));
+}
+
 static void fsck_recipe_report(invfs_volume *v, invfs_fsck_report *rep,
                                int probe_segments)
 {
@@ -1815,8 +1847,20 @@ static int fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix,
                         "inside a quarantined key range, which is damage -f "
                         "can address\n");
     } else {
+        const char *trace = getenv("INVFS_PERF_TRACE");
+        int trace_io = trace && trace[0] == '1';
+        fsck_io_sample start, after_nlink;
+
+        if (trace_io)
+            start = fsck_sample_io(v);
         fsck_nlink_report(v, rep);
+        if (trace_io)
+            after_nlink = fsck_sample_io(v);
         fsck_recipe_report(v, rep, !fast);
+        if (trace_io) {
+            fsck_trace_io("nlink", start, after_nlink);
+            fsck_trace_io("recipes", after_nlink, fsck_sample_io(v));
+        }
     }
 
     if (!fix || !q.n)
