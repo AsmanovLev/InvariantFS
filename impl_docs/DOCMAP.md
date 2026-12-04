@@ -83,6 +83,7 @@ are gitignored and produced by `make docs`.
 | `docs/benchmarks/AUDIO-BATCH.md` | Audio album-batch benchmark (synthetic corpus) |
 | `docs/benchmarks/AVRECODE-BENCH.md` | avrecode three-profile bench (synthetic H.264 corpus) |
 | `docs/benchmarks/JXL-BATCH.md` | JXL photo-batch benchmark (synthetic corpus) |
+| `docs/benchmarks/MEM-TRACE-STAND.md` | Bare-metal stand memory profile (`1.9 TiB`, `272922` files): `INVFS_MEM_TRACE` / `smaps` breakdown |
 | `docs/benchmarks/NBLI-BENCH.md` | NBLI prototype bench vs the JXL lane (burst corpus + one real photo) |
 | `docs/benchmarks/QCOW2-COMPRESSION-BENCHMARK.md` | QCOW2 & VM Image Compression & Performance Benchmark |
 | `docs/benchmarks/VFS-PROBE.md` | VFS probe results: ext4 vs invfs vs tmpfs on one box (WP622) |
