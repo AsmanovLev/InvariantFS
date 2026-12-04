@@ -247,6 +247,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          git checkout -- .
           git pull --rebase origin main
           sh packaging/stamp-version.sh "$TAG"
           VER="${TAG#v}"
