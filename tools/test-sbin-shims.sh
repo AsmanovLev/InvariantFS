@@ -44,11 +44,20 @@ $B/invf-fsck "$IMG" | grep -q "^OK$" || fail "fresh image not clean"
 
 echo "== [2] fsck.invfs on a clean volume =="
 "$S/fsck.invfs" "$IMG" >/dev/null || fail "bare check rc=$?"
-"$S/fsck.invfs" -a "$IMG" >/dev/null || fail "-a rc=$?"
+"$S/fsck.invfs" -a "$IMG" > "$WORK/preen.txt" || fail "-a rc=$?"
+grep -q "segment payload decode skipped via --fast" "$WORK/preen.txt" \
+    || fail "-a did not enable --fast preen mode"
+"$S/fsck.invfs" -a -f "$IMG" > "$WORK/preen-full.txt" || fail "-a -f rc=$?"
+if grep -q -- "--fast" "$WORK/preen-full.txt"; then
+    fail "-a -f skipped segment decode despite -f"
+fi
 "$S/fsck.invfs" -p "$IMG" >/dev/null || fail "-p rc=$?"
 "$S/fsck.invfs" -n "$IMG" >/dev/null || fail "-n rc=$?"
 "$S/fsck.invfs" -f "$IMG" >/dev/null || fail "-f rc=$?"
 "$S/fsck.invfs" -V >/dev/null || fail "-V rc=$?"
+if $B/invf-fsck --fast --cut "$IMG" >/dev/null 2>&1; then
+    fail "invf-fsck --fast --cut must fail"
+fi
 
 echo "== [3] stale RT30 crc -> DAMAGED, exit 4 =="
 cp "$IMG" "$WORK/dmg.img"

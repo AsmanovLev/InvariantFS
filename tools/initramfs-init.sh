@@ -336,11 +336,12 @@ FUSE_OPTS="suid${SURVIVE_TERM:+,$SURVIVE_TERM}${ALLOW_OTHER:+,$ALLOW_OTHER}"
 
 # Pre-mount check, the way the dracut module has always done it
 # (packaging/dracut/90invfs/invfs-mount.sh:51).  Check-only, warn-only, and the
-# verdict kept in a log that outlives switch_root.  `fsck.invfs -a` never
+# verdict kept in a log that outlives switch_root.  `fsck.invfs -a` neve
 # repairs by design -- only an operator's `-y` does -- so a DAMAGED-but-readable
 # volume still mounts, but never silently: this is the fstab passno=1 analogue
 # for a root that the initramfs mounts rather than fstab.
 if command -v fsck.invfs >/dev/null 2>&1; then
+    tlog "pre-mount check: running fsck.invfs -a $INVFS_RAW..."
     if fsck.invfs -a "$INVFS_RAW" >/tmp/invfs-fsck.log 2>&1; then
         tlog "pre-mount check: clean"
     else
@@ -465,7 +466,7 @@ mount -t cgroup2 cgroup2 /mnt/invfs/sys/fs/cgroup 2>/dev/null || true
 
 # Kernel modules: the guest kernel has virtio-net as a module; initramfs
 # carries net_failover + virtio_net built from the same tree. insmod BEFORE
-# the chroot owns the network devices (idempotent if already loaded near
+# the chroot owns the network devices (idempotent if already loaded nea
 # the top). Accept either layout (mkinitramfs.sh writes /lib/modules;
 # the maintained skeleton also stages them under /modules).
 for mod in failover net_failover virtio_net; do
@@ -532,11 +533,11 @@ ls -l "/mnt/invfs$INIT" 2>&1 | sed 's/^/[init] /'
 # for the case where the in-chroot test itself cannot run.
 # Resolve a path INSIDE the mount, following one symlink component at a time.
 #
-# `readlink` cannot cross a symlinked DIRECTORY: for
+# `readlink` cannot cross a symlinked DIRECTORY: fo
 #   /nix/var/nix/profiles/system/init
 # where `system` is itself a link into /nix/store, `readlink` on that whole path
 # fails with ENOENT -- the kernel must resolve `system` first, and from the
-# initramfs's root it cannot. Measured 2026-11-25, run 45556796872: the walker
+# initramfs's root it cannot. Measured 2026-11-25, run 45556796872: the walke
 # printed `hop1 /init -> /nix/var/nix/profiles/system/init` and then stopped,
 # with 40296 files mounted and a NixOS root behind them.
 #

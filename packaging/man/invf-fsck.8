@@ -73,6 +73,12 @@ silently emptied. Standalone mode: combines only with
 .BR \-\-dry\-run ", " \-q " and " \-\-list\-damaged ,
 never with
 .BR \-f .
+.TP
+.B \-\-fast
+Skip per-segment payload decoding during the recipe audit (boot-time preen);
+metadata pages, nlink/fan-in accounting, mirror state, and recipe blob
+existence/coherence are still verified. Does not combine with
+.BR \-\-cut .
 
 .SH EXIT STATUS
 0 when no issues were found (or all fixed); 1 on tool/open failure;

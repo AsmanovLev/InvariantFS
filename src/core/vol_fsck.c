@@ -18,7 +18,7 @@
  * v2 helpers; vol_fsck_scan dispatches to it for VOLF_META volumes. WP86 added
  * the containment walk and the -f repair behind the same entry point. */
 static int fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix,
-                        int discard_reachable);
+                        int discard_reachable, int fast);
 
 /* ================= fsck / repair =================
  * WP27 note on physical addressing: AST entries store the segment's pba
@@ -103,8 +103,8 @@ int vol_fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix)
     return vol_fsck_scan_ex(v, rep, fix, 0);
 }
 
-int vol_fsck_scan_ex(invfs_volume *v, invfs_fsck_report *rep, int fix,
-                     int discard_reachable)
+int vol_fsck_scan_opts(invfs_volume *v, invfs_fsck_report *rep, int fix,
+                       int discard_reachable, int fast)
 {
     /* WP-M4: the checker validates the RT30 root descriptor and walks the
      * base B+-tree. WP86 gave it a repair (the quarantined key ranges are
@@ -150,7 +150,13 @@ int vol_fsck_scan_ex(invfs_volume *v, invfs_fsck_report *rep, int fix,
     if (vol_delta_count(v) > 0 && !v->savepoint_live)
         (void)vol_fold(v);
 
-    return fsck_scan(v, rep, fix, discard_reachable);
+    return fsck_scan(v, rep, fix, discard_reachable, fast);
+}
+
+int vol_fsck_scan_ex(invfs_volume *v, invfs_fsck_report *rep, int fix,
+                     int discard_reachable)
+{
+    return vol_fsck_scan_opts(v, rep, fix, discard_reachable, 0);
 }
 
 /* ================= WP-M4/WP86: metadata store fsck ==========================
@@ -1584,14 +1590,15 @@ static void fsck_segment_note(invfs_volume *v, invfs_fsck_report *rep,
     fsck_note(rep, b);
 }
 
-static void fsck_recipe_report(invfs_volume *v, invfs_fsck_report *rep)
+static void fsck_recipe_report(invfs_volume *v, invfs_fsck_report *rep,
+                               int probe_segments)
 {
     invfs_recipe_audit a;
     uint64_t i;
     fsck_own_ctx oc;
     int have_own = 0;
 
-    if (vol_recipe_audit(v, &a) != 0) {
+    if (vol_recipe_audit_ex(v, &a, probe_segments) != 0) {
         rep->recipe_partial = 1;
         fsck_note(rep, "the recipe resolvability check could not be "
                           "completed (the live-inode walk failed); the count "
@@ -1653,7 +1660,7 @@ static void fsck_recipe_report(invfs_volume *v, invfs_fsck_report *rep)
 }
 
 static int fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix,
-                        int discard_reachable)
+                        int discard_reachable, int fast)
 {
     invfs_blkptr root;
     bt_stat st;
@@ -1809,7 +1816,7 @@ static int fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix,
                         "can address\n");
     } else {
         fsck_nlink_report(v, rep);
-        fsck_recipe_report(v, rep);
+        fsck_recipe_report(v, rep, !fast);
     }
 
     if (!fix || !q.n)

@@ -5,12 +5,12 @@
 #   fsck.invfs [-a|-p|-y|-n] [-f] [-v] [-V] [-C [fd]] [-t fstype] filesys
 #
 # Exit codes follow fsck(8), not invf-fsck:
-#   0  no errors (includes MIRROR STALE: the tree is walkable, the mirror
+#   0  no errors (includes MIRROR STALE: the tree is walkable, the mirro
 #      is behind -- a loud warning, not a boot-stopper)
 #   1  errors corrected (invf-fsck printed REPAIRED)
 #   4  errors left uncorrected (DAMAGED with -a/-p/-n, or -f refused a range)
 #   8  operational error (cannot open/scan, DEGRADED repair refused)
-#   16 usage error
+#   16 usage erro
 # (2 = reboot and 32 = cancelled never occur.)
 #
 # Safety rule: ONLY -y repairs, and -y maps to `invf-fsck --fix`, which
@@ -20,6 +20,7 @@
 # and stays a manual `invf-fsck -f --discard-reachable` decision.
 PROG=fsck.invfs
 MODE=check
+PREEN=0
 FORCE=0
 VERBOSE=0
 FSTYPE_OK=""
@@ -59,7 +60,7 @@ FSCK=$(find_tool invf-fsck) || { echo "$PROG: invf-fsck not found" >&2; exit 8; 
 TARGET=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        -a|-p) MODE=check; shift;;
+        -a|-p) MODE=check; PREEN=1; shift;;
         -y) MODE=yes; shift;;
         -n) MODE=no; shift;;
         -f) FORCE=1; shift;;
@@ -99,10 +100,15 @@ if [ -z "$OUT" ]; then
 fi
 trap 'rm -f "$OUT"' EXIT INT TERM
 
+EXTRA=""
+if [ "$PREEN" = 1 ] && [ "$FORCE" = 0 ]; then
+    EXTRA="--fast"
+fi
+
 if [ "$MODE" = "yes" ]; then
     "$FSCK" "$TARGET" --fix >"$OUT" 2>&1
 else
-    "$FSCK" "$TARGET" >"$OUT" 2>&1
+    "$FSCK" ${EXTRA:+$EXTRA} "$TARGET" >"$OUT" 2>&1
 fi
 RC=$?
 cat "$OUT"

@@ -31,7 +31,7 @@ int main(int argc, char **argv)
     const char *img = NULL;
     int fix = 0, quiet = 0, repair = 0, i;
     int discard_reachable = 0, list_damaged = 0;
-    int cut = 0, dry = 0;
+    int cut = 0, dry = 0, fast = 0;
     int err = 0;
     invfs_volume *v;
     invfs_fsck_report rep;
@@ -65,7 +65,10 @@ int main(int argc, char **argv)
                 "      Standalone: combines only with --dry-run, -q and\n"
                 "      --list-damaged, never with -f.\n"
                 "  --dry-run  with --cut: print what would be cut and\n"
-                "      change nothing.\n");
+                "      change nothing.\n"
+                "  --fast  skip per-segment payload decode checks in the\n"
+                "      recipe audit (metadata, nlink/fan-in and recipe\n"
+                "      blobs are still checked; used by fsck.invfs -a).\n");
             return 2;
         }
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
@@ -85,6 +88,8 @@ int main(int argc, char **argv)
             cut = 1;
         else if (strcmp(argv[i], "--dry-run") == 0)
             dry = 1;
+        else if (strcmp(argv[i], "--fast") == 0)
+            fast = 1;
         else if (strcmp(argv[i], "-q") == 0)
             quiet = 1;
         else
@@ -101,11 +106,11 @@ int main(int argc, char **argv)
      * rewrites recipes, so it never combines with the metadata repair
      * flags; --dry-run without --cut would parse, do nothing, and leave
      * the operator believing a plan was printed. */
-    if (cut && (fix || repair || discard_reachable)) {
+    if (cut && (fix || repair || discard_reachable || fast)) {
         fprintf(stderr, "invf-fsck: --cut is a standalone mode (only "
                         "--dry-run, -q and --list-damaged may combine "
                         "with it); it never combines with -f/--repair/"
-                        "--discard-reachable.\n");
+                        "--discard-reachable/--fast.\n");
         return 2;
     }
     if (dry && !cut) {
@@ -270,7 +275,7 @@ int main(int argc, char **argv)
         int mstale = -1, mstale_after = -1, mresynced = 0;
         const char *mwhy = NULL, *mwhy_after = NULL;
         (void)vol_mirror_compare(v, &mstale, &mwhy);
-        if (vol_fsck_scan_ex(v, &rep, fix, discard_reachable) != 0) {
+        if (vol_fsck_scan_opts(v, &rep, fix, discard_reachable, fast) != 0) {
             fprintf(stderr, "invf-fsck:  scan failed\n");
             vol_close(v);
             return 1;
@@ -455,6 +460,11 @@ int main(int argc, char **argv)
                 printf("  live recipes: %llu UNREADABLE of %llu live inode(s) "
                         "with content (each offender is named above)\n",
                         (unsigned long long)rep.recipe_bad,
+                        (unsigned long long)rep.recipe_checked);
+            else if (fast)
+                printf("  live recipes: ok (%llu live inode(s) with content, "
+                        "every recipe blob they name loads and parses; "
+                        "segment payload decode skipped via --fast)\n",
                         (unsigned long long)rep.recipe_checked);
             else
                 printf("  live recipes: ok (%llu live inode(s) with content, "

@@ -152,6 +152,10 @@ int vol_fsck_scan(invfs_volume *v, invfs_fsck_report *rep, int fix);
  * value any in-tree caller passes) never destroys a key a live inode needs. */
 int vol_fsck_scan_ex(invfs_volume *v, invfs_fsck_report *rep, int fix,
                      int discard_reachable);
+/* Same as vol_fsck_scan_ex, with `fast` nonzero to skip per-segment payload
+ * decoding in the recipe audit (boot-time preen). */
+int vol_fsck_scan_opts(invfs_volume *v, invfs_fsck_report *rep, int fix,
+                       int discard_reachable, int fast);
 int  vol_read_block(invfs_volume *v, uint64_t pba, void *buf);
 
 uint64_t vol_create_file(invfs_volume *v, const char *name,
@@ -723,6 +727,11 @@ typedef struct {
 /* Returns 0 = audit completed (read *out*), -1 = the live-inode walk
  * failed, in which case the caller must treat the result as PARTIAL. */
 int vol_recipe_audit(invfs_volume *v, invfs_recipe_audit *out);
+/* Same as vol_recipe_audit, controlling whether payload data segments are
+ * decoded (`probe_segments=1`, full check) or skipped (`probe_segments=0`,
+ * fast metadata + recipe check). */
+int vol_recipe_audit_ex(invfs_volume *v, invfs_recipe_audit *out,
+                        int probe_segments);
 
 /* ---- damage ledger (WP-J): per-file damage enumeration, read-only ----
  * One row per live file the volume cannot read back fully, as named by the

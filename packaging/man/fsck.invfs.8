@@ -38,7 +38,13 @@ is refused outright; it destroys files and stays a manual
 .B "invf-fsck \-f \-\-discard-reachable"
 decision.
 .B \-f
-forces the (always full) check,
+forces the (always full) check (whereas
+.BR \-a " / " \-p
+pass
+.B \-\-fast
+to
+.B invf-fsck
+to skip per-segment payload decoding during boot preen),
 .B \-C
 is accepted and ignored (no progress reporting),
 .B \-V

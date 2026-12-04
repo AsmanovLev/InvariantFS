@@ -6200,6 +6200,7 @@ int vol_nlink_audit(invfs_volume *v, invfs_nlink_audit *out)
 
 typedef struct {
     invfs_recipe_audit *a;
+    int probe_segments;
 } recipe_audit_ctx;
 
 static void recipe_fault(invfs_recipe_audit *a, uint64_t id, uint32_t kind,
@@ -6332,7 +6333,11 @@ static int recipe_audit_cb(invfs_volume *v, uint64_t inode_id, const char *name,
              * blob, and those stay clean. */
             if (vol_recipe_coherence(name, &in, blob, blen) != INVFS_COH_OK)
                 kind = INVFS_RECIPE_BAD_INCOHERENT;
-            else {
+            else if (!c->probe_segments) {
+                vol_ast_recipe_parsed_free(&ah, ents);
+                free(blob);
+                return 0;
+            } else {
                 /* WP613: one layer down -- a coherent recipe whose DATA
                  * segment no longer decodes is the same unreadable file
                  * (the read path serves EIO), and until now it was
@@ -6368,7 +6373,8 @@ static int recipe_audit_cb(invfs_volume *v, uint64_t inode_id, const char *name,
     return 0;
 }
 
-int vol_recipe_audit(invfs_volume *v, invfs_recipe_audit *out)
+int vol_recipe_audit_ex(invfs_volume *v, invfs_recipe_audit *out,
+                        int probe_segments)
 {
     recipe_audit_ctx c;
     int rc;
@@ -6380,8 +6386,14 @@ int vol_recipe_audit(invfs_volume *v, invfs_recipe_audit *out)
         return -1;
     memset(&c, 0, sizeof c);
     c.a = out;
+    c.probe_segments = probe_segments;
     rc = vol_iter_live_inodes(v, recipe_audit_cb, &c);
     return rc < 0 ? -1 : 0;
+}
+
+int vol_recipe_audit(invfs_volume *v, invfs_recipe_audit *out)
+{
+    return vol_recipe_audit_ex(v, out, 1);
 }
 
 /* ------------------------------------------------------------------ */
