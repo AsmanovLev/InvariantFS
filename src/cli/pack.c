@@ -104,9 +104,9 @@
  * <name>-<version>-<platform>.tar.gz for the tarball fallback). */
 #define DEFAULT_RELEASE_BASE \
     "https://github.com/AsmanovLev/InvariantFS-registry"
-/* Default tag carrying the .ivpack assets (registry/docs/IVPACK-RELEASES.md:
- * one tag carries all packs; v1.2.0 is the static musl .ivpack deliverable). */
-#define DEFAULT_IVPACK_TAG "v1.2.0"
+/* Default tag carrying the .ivpack assets: "latest" tracks GitHub's
+ * /releases/latest/download redirect; --release-tag pins an explicit tag. */
+#define DEFAULT_IVPACK_TAG "latest"
 /* Cap on files named by one sha256 listing (release extras check). */
 #define MAX_REL_FILES 1024
 
@@ -1586,8 +1586,12 @@ static int repo_fetch_tarball(const reg_pack *best, pack_repo *raw,
         }
     } else {
         char base[512];
-        if (snprintf(base, sizeof base, "%s/releases/download/%s",
-                     DEFAULT_RELEASE_BASE, tag) >= (int)sizeof base) {
+        int nbase = (strcmp(tag, "latest") == 0)
+            ? snprintf(base, sizeof base, "%s/releases/latest/download",
+                       DEFAULT_RELEASE_BASE)
+            : snprintf(base, sizeof base, "%s/releases/download/%s",
+                       DEFAULT_RELEASE_BASE, tag);
+        if (nbase < 0 || nbase >= (int)sizeof base) {
             fprintf(stderr, "invf-pack: release path too long\n");
             return -1;
         }
@@ -2005,8 +2009,12 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
         }
     } else {
         char base[512];
-        if (snprintf(base, sizeof base, "%s/releases/download/%s",
-                     DEFAULT_RELEASE_BASE, tag) >= (int)sizeof base) {
+        int nbase = (strcmp(tag, "latest") == 0)
+            ? snprintf(base, sizeof base, "%s/releases/latest/download",
+                       DEFAULT_RELEASE_BASE)
+            : snprintf(base, sizeof base, "%s/releases/download/%s",
+                       DEFAULT_RELEASE_BASE, tag);
+        if (nbase < 0 || nbase >= (int)sizeof base) {
             fprintf(stderr, "invf-pack: release path too long\n");
             return -1;
         }
@@ -4543,7 +4551,7 @@ static void usage(void)
         "registry (bare names): `install <name>` (no slash) that is not\n"
         "installed locally installs the runnable release bundle by default:\n"
         "the pack's .ivpack <name>-<version>.ivpack from the registry's\n"
-        "GitHub release assets (default tag v1.1.0; --release-tag\n"
+        "GitHub release assets (default tag latest; --release-tag\n"
         "overrides), tarball fallback with one loud line when the pack\n"
         "has no .ivpack. `name@version` pins the version and always\n"
         "resolves through the registry (never the local roots); a version\n"

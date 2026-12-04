@@ -347,7 +347,7 @@ $B/invf-pack install --repo "$FIXREPO" --volume "$IMG2" \
 grep -q "fetching vxr 1.0.0 release v1.0.0/vxr-1.0.0-" rel1.log \
     || fail "leg8: no release fetching line"
 # vxr ships no .ivpack: exactly ONE loud fallback line, then the tarball.
-grep -q "no .ivpack asset for vxr 1.0.0 under tag v1.1.0" rel1.log \
+grep -q "no .ivpack asset for vxr 1.0.0 under tag latest" rel1.log \
     || fail "leg8: no loud .ivpack fallback line"
 [ "$(grep -c "falling back to the release tarball" rel1.log)" = "1" ] \
     || fail "leg8: fallback line is not exactly one"
@@ -363,7 +363,7 @@ $B/invf-pack install --repo "$FIXREPO" --volume "$IMG3" \
     || fail "release latest rc=$?"
 grep -q "fetching vxr 2.0.0 release" rel2.log \
     || fail "leg9: latest (2.0.0) not picked"
-grep -q "no .ivpack asset for vxr 2.0.0 under tag v1.1.0" rel2.log \
+grep -q "no .ivpack asset for vxr 2.0.0 under tag latest" rel2.log \
     || fail "leg9: no loud .ivpack fallback line"
 grep -q "signature OK" rel2.log || fail "leg9: no signature-OK gate note"
 [ "$(count_packs "$IMG3")" = "1" ] || fail "leg9: pack count"
@@ -486,7 +486,7 @@ EOF
 mkivpack() {
     local n="$1" ver="$2"
     local d="$WORK/repo/codecpacks/$n/$ver" st="$WORK/ivstage"
-    local out="$WORK/repo/releases/download/v1.1.0" entries
+    local out="$WORK/repo/releases/download/latest" entries
     rm -rf "$st"
     mkdir -p "$st" "$out"
     cp -a "$d/manifest" "$d/bin" "$st/"
@@ -504,7 +504,7 @@ mkivpack() {
 }
 mkivpack vxi 1.0.0
 mkivpack vxn 1.0.0
-cp "$WORK/repo/releases/download/v1.1.0/vxi-1.0.0.ivpack" \
+cp "$WORK/repo/releases/download/latest/vxi-1.0.0.ivpack" \
     "$WORK/vxi-1.0.0.ivpack.good"
 pass "ivpack fixture ready (vxi with lib, vxn bin-only)"
 
@@ -513,7 +513,7 @@ $B/invf-mkfs "$IMG5" 1 >/dev/null
 $B/invf-pack install -y --repo "$FIXREPO" --volume "$IMG5" \
     "vxi@1.0.0" --release > iv1.log 2>&1 \
     || fail ".ivpack install rc=$?"
-grep -q "fetching vxi 1.0.0 release v1.1.0/vxi-1.0.0.ivpack" iv1.log \
+grep -q "fetching vxi 1.0.0 release latest/vxi-1.0.0.ivpack" iv1.log \
     || fail "leg13: no .ivpack fetching line"
 grep -q "(.ivpack, .*file(s) verified" iv1.log \
     || fail "leg13: no .ivpack verified line"
@@ -578,7 +578,7 @@ $B/invf-pack list --volume "$IMG6" 2>&1 | grep -q "vxn.*\[ivpack\]" \
 pass "no-.so .ivpack installs bin-only, still [ivpack]"
 
 echo "== [15] tampered .ivpack refuses =="
-TAMPI="$WORK/repo/releases/download/v1.1.0/vxi-1.0.0.ivpack"
+TAMPI="$WORK/repo/releases/download/latest/vxi-1.0.0.ivpack"
 rm -rf "$WORK/ivtamper"
 mkdir -p "$WORK/ivtamper"
 cp -a "$VXDIR/manifest" "$VXDIR/bin" "$VXDIR/lib" "$WORK/ivtamper/"
