@@ -232,10 +232,8 @@ int invfs_inproc_eligible(const char *packname, const char *packdir,
      * refuses here even though the install gate may have prompted past
      * it: a prompted install runs out-of-process, where a tampered
      * helper is contained; in-process there is no containment left. */
-    if (pack_sig_default_keyring(keyring, sizeof keyring, kerr, sizeof kerr) != 0) {
-        SAY("no keyring (%s)", kerr);
-        return 0;
-    }
+    if (pack_sig_default_keyring(keyring, sizeof keyring, kerr, sizeof kerr) != 0)
+        keyring[0] = 0; /* built-in trusted keys still apply */
     st = pack_sig_verify_dir(packdir, keyring, err, sizeof err);
     if (st != INPROC_PACK_SIG_OK) {
         SAY("signature %s (%s)",

@@ -1972,6 +1972,7 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
     char (*brels)[256] = NULL;
     int nbrels = 0, bfiles = 0;
     int miss = 0;
+    int defer_manifest_sig = 0;
     src_out[0] = 0;
     stage_top_out[0] = 0;
     if (missing)
@@ -2382,6 +2383,21 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
                 /* Source or build payload in raw-tree not shipped in binary .ivpack bundle */
                 continue;
             }
+            if (strcmp(rel, "manifest") == 0) {
+                char sigp[MAX_PATH];
+                struct stat sst;
+                if (snprintf(sigp, sizeof sigp, "%s/manifest.sig", dl) < (int)sizeof sigp &&
+                    lstat(sigp, &sst) == 0 && S_ISREG(sst.st_mode)) {
+                    /* Signed .ivpack bundles carry an integrity = <blake3> line
+                     * appended at pack-sign time (covering lib/ + bin/), so
+                     * manifest bytes differ from raw-tree manifest; defer to
+                     * full Ed25519 + integrity verification once transport
+                     * sha256 is removed below. */
+                    defer_manifest_sig = 1;
+                    rfiles++;
+                    continue;
+                }
+            }
             if (r256_file(dest, got) != 0 ||
                 strcasecmp(expect, got) != 0) {
                 fprintf(stderr, "invf-pack: REFUSED: sha256 mismatch for "
@@ -2407,6 +2423,19 @@ static int repo_fetch_ivpack(const reg_pack *best, pack_repo *raw,
      * the staged tree before the install handoff, exactly like the raw
      * and tarball paths. lib/ stays: verified above, dormant by design. */
     unlink(shpath);
+    if (defer_manifest_sig) {
+        char kr[MAX_PATH], sig_err[512];
+        if (pack_sig_default_keyring(kr, sizeof kr, NULL, 0) != 0)
+            kr[0] = 0;
+        if (pack_sig_verify_dir(dl, kr, sig_err, sizeof sig_err) != PACK_SIG_OK) {
+            fprintf(stderr, "invf-pack: REFUSED: signed .ivpack %s %s failed "
+                    "signature verification: %s\n", best->name, best->version,
+                    sig_err);
+            rmtree(scratch);
+            stage_top_out[0] = 0;
+            return -1;
+        }
+    }
     /* the bundle is no longer needed; drop it before the handoff so a
      * later rmtree only ever sees the verified tree */
     unlink(zbpath);

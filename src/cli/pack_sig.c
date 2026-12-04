@@ -443,17 +443,36 @@ static int load_key_file(const char *path, const char *tag,
     return rc;
 }
 
-/* True iff <keyring_dir>/<*.pub> holds pk. Malformed .pub files are
- * IGNORED (ssh-known_hosts convention): one broken key must not veto
- * installs signed by the good ones. An unreadable keyring directory is
- * an error only when we need a key and found none — reported as "no
- * trusted key", which is the actionable form either way. */
+/* Official InvariantFS-registry release public keys (Ed25519).
+ * Checked before the user keyring so official signed .ivpack releases
+ * verify out of the box without manual key import. */
+static const char *const BUILTIN_TRUSTED_KEYS[] = {
+    "b9e295197bd93025997682bb6093ac38fc62bf11abdfaf3a47e7d9dc922ee3a5", /* release-primary */
+    "aef0ed8a6096ef720f8a05fafe364dd1192e1ec0c814735342d149cbc781eb79", /* release-backup */
+};
+
+/* True iff BUILTIN_TRUSTED_KEYS or <keyring_dir>/<*.pub> holds pk.
+ * Malformed .pub files are IGNORED (ssh-known_hosts convention): one broken
+ * key must not veto installs signed by the good ones. An unreadable keyring
+ * directory is an error only when we need a key and found none — reported as
+ * "no trusted key", which is the actionable form either way. */
 static int keyring_has(const char *keyring_dir, const unsigned char pk[32])
 {
-    DIR *d = opendir(keyring_dir);
+    size_t bi;
+    DIR *d;
     struct dirent *de;
     int hit = 0;
 
+    for (bi = 0; bi < sizeof BUILTIN_TRUSTED_KEYS / sizeof BUILTIN_TRUSTED_KEYS[0]; bi++) {
+        unsigned char k[32];
+        if (invfs_hex_decode(BUILTIN_TRUSTED_KEYS[bi], k, 32) == 0 &&
+            !memcmp(k, pk, 32))
+            return 1;
+    }
+
+    if (!keyring_dir || !keyring_dir[0])
+        return 0;
+    d = opendir(keyring_dir);
     if (!d)
         return 0;
     while ((de = readdir(d)) != NULL) {
