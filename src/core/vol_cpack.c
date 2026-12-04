@@ -201,7 +201,10 @@ static int tool_exec_lim(char *const argv[], uint64_t mem_cap,
 static int tool_exec_strict(char *const argv[], uint64_t mem_cap,
                             const char *work_dir)
 {
-    return invfs_helper_exec(argv, mem_cap, NULL, work_dir, 1, NULL, 0, 0);
+    invfs_helper_sandbox sb;
+    memset(&sb, 0, sizeof sb);
+    sb.rw_dir = work_dir;
+    return invfs_helper_exec(argv, mem_cap, &sb, work_dir, 1, NULL, 0, 0);
 }
 
 /* The scratch DIRECTORY is chosen by src/core/tool_scratch.c, which takes
