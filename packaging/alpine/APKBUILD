@@ -13,7 +13,7 @@
 #   abuild -r
 #
 pkgname=invfs
-_releasever=${INVFS_APK_VERSION:-0.7.0-rc3}
+_releasever=${INVFS_APK_VERSION:-0.7.0-rc8}
 pkgver=${_releasever/-rc/_rc}
 pkgrel=1
 pkgdesc="Semantic content-addressed filesystem with a bit-exactness invariant"
@@ -26,7 +26,7 @@ depends="fuse3 zstd zlib gcompat"
 makedepends=""
 options="!strip !check"
 source="invfs-v${_releasever}-x86_64.tar.zst"
-sha256sums="c146b6cda2f8a4142ca4b00661a0205dab9a1e25f614d520b394a84d4a0e462e  invfs-v0.7.0-rc3-x86_64.tar.zst"
+sha256sums="b29601edd2c8765ad8e494a8570f2a131029b1b3b389248a5c5e76348e07748d  invfs-v0.7.0-rc8-x86_64.tar.zst"
 
 builddir="$srcdir/invfs-v${_releasever}-x86_64"
 
