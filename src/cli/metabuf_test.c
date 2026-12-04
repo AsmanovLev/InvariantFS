@@ -478,6 +478,79 @@ static void test_zone_scan_hint(invfs_volume *v, const char *img)
     mbuf_free(v, b);
 }
 
+/* Fragmented free space must not invalidate a negative allocation hint until
+ * adjacent frees actually create a run large enough to satisfy it. */
+static void test_data_zone_failed_run(void)
+{
+    invfs_volume *v = calloc(1, sizeof *v);
+    uint64_t found;
+    uint8_t bitmap[20];
+
+    if (!v) { ok(0, "allocate data-zone test volume"); return; }
+    memset(bitmap, 0xff, sizeof bitmap);
+    v->bitmap = bitmap;
+    v->sb.total_blocks = 160;
+    v->sb.raw_zone_start = 16;
+    v->sb.raw_zone_blocks = 64;
+    v->sb.shadow_zone_start = 80;
+    v->sb.shadow_zone_blocks = 80;
+    v->raw_cursor = 16;
+    v->shadow_cursor = 80;
+
+    bit_clr(bitmap, 20); bit_clr(bitmap, 21);
+    bit_clr(bitmap, 24); bit_clr(bitmap, 25);
+    bit_clr(bitmap, 40); bit_clr(bitmap, 41);
+    v->raw_free = 6;
+    v->free_blocks = 6;
+    found = alloc_blocks(v, 16, 64, 4, 0, INVFS_ALLOC_DATA);
+    ok(found == 0 && v->raw_fail_run == 4, "fragmented RAW caches failed four-block request");
+    vol_free_blocks(v, 23, 1);
+    ok(v->raw_fail_run == 4, "small free keeps failed RAW hint");
+    found = alloc_blocks(v, 16, 64, 4, 0, INVFS_ALLOC_DATA);
+    ok(found == 0 && v->raw_fail_run == 4, "cached RAW failure survives another request");
+    vol_free_blocks(v, 22, 1);
+    ok(v->raw_fail_run == 0, "merging RAW holes invalidates failed hint");
+    found = alloc_blocks(v, 16, 64, 6, 0, INVFS_ALLOC_DATA);
+    ok(found == 20, "freed RAW run crossing cursor becomes allocatable");
+
+    bit_clr(bitmap, 90); bit_clr(bitmap, 91);
+    bit_clr(bitmap, 94); bit_clr(bitmap, 95);
+    bit_clr(bitmap, 110); bit_clr(bitmap, 111);
+    v->shadow_free = 6;
+    v->free_blocks += 6;
+    found = alloc_blocks(v, 80, 80, 4, 0, INVFS_ALLOC_DATA);
+    ok(found == 0 && v->shadow_fail_run == 4, "fragmented Shadow caches failed four-block request");
+    vol_free_blocks(v, 93, 1);
+    ok(v->shadow_fail_run == 4, "small free keeps failed Shadow hint");
+    vol_free_blocks(v, 92, 1);
+    ok(v->shadow_fail_run == 0, "merging Shadow holes invalidates failed hint");
+    found = alloc_blocks(v, 80, 80, 4, 0, INVFS_ALLOC_DATA);
+    ok(found >= 90 && found + 4 <= 96, "freed Shadow run becomes allocatable");
+
+    bit_clr(bitmap, 116); bit_clr(bitmap, 117);
+    bit_clr(bitmap, 118); bit_clr(bitmap, 119);
+    v->shadow_free += 4;
+    v->free_blocks += 4;
+    v->shadow_cursor = 120; /* allocated block immediately after free run */
+    found = alloc_blocks(v, 80, 80, 4, 0, INVFS_ALLOC_DATA);
+    ok(found == 116, "occupied cursor does not split a free run behind it");
+
+    bit_clr(bitmap, 158); bit_clr(bitmap, 159);
+    v->shadow_free += 2;
+    v->free_blocks += 2;
+    v->shadow_fail_run = 4;
+    vol_free_blocks(v, 157, 1);
+    vol_free_blocks(v, 156, 1);
+    ok(v->shadow_fail_run == 4, "protected anchor cannot extend a freed run");
+    vol_free_blocks(v, 155, 1);
+    ok(v->shadow_fail_run == 0, "free run below anchor clears failed hint");
+    found = alloc_blocks(v, 80, 80, 4, 0, INVFS_ALLOC_DATA);
+    ok(found == 155, "free run below anchor becomes allocatable");
+
+    free(v->bm_dirty);
+    free(v);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : "/tmp";
@@ -502,6 +575,7 @@ int main(int argc, char **argv)
 
     test_layout();
     test_page_format();
+    test_data_zone_failed_run();
 
     snprintf(img, sizeof img, "%s/invf-metabuf_test.img", dir);
     if (image_make(img, FB_TOTAL) != 0) {

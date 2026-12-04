@@ -2530,6 +2530,19 @@ uint64_t alloc_blocks(invfs_volume *v, uint64_t zone_start, uint64_t zone_len,
     if (i < zone_start || i >= zone_end)
         i = zone_start;
 
+    /* A free can rewind the cursor into the middle of a free run. Start
+     * far enough to include any run of n blocks crossing that cursor;
+     * otherwise a complete circular scan can split and miss that run. */
+    if (n > 1 && !bit_get(v->bitmap, i) && !anchor_block_protected(v, i)) {
+        uint64_t back = 0;
+        while (back < n - 1 && i > zone_start &&
+               !bit_get(v->bitmap, i - 1) &&
+               !anchor_block_protected(v, i - 1)) {
+            i--;
+            back++;
+        }
+    }
+
     for (count = 0; count < zone_len; count++) {
         if (i >= zone_end) { i = zone_start; start = 0; }
         /* The anchor is the last block of the device and therefore inside the
@@ -3890,6 +3903,33 @@ static int pba_ref_owners_dbg(invfs_volume *v, uint64_t pba)
 }
 #endif
 
+/* A cached failed run remains valid if this free cannot create a run of
+ * that length. Only the neighbours of the freed extent can join it; stop
+ * looking as soon as the cached size is reached. */
+static void invalidate_failed_run(invfs_volume *v, uint64_t pba, uint64_t end,
+                                  uint64_t zone_start, uint64_t zone_end,
+                                  uint64_t *fail_run)
+{
+    uint64_t left = pba, right = end;
+
+    if (!*fail_run || end <= pba)
+        return;
+    if (pba < zone_start || end > zone_end) {
+        *fail_run = 0;
+        return;
+    }
+    while (right - left < *fail_run && left > zone_start &&
+           !bit_get(v->bitmap, left - 1) &&
+           !anchor_block_protected(v, left - 1))
+        left--;
+    while (right - left < *fail_run && right < zone_end &&
+           !bit_get(v->bitmap, right) &&
+           !anchor_block_protected(v, right))
+        right++;
+    if (right - left >= *fail_run)
+        *fail_run = 0;
+}
+
 static void vol_free_run(invfs_volume *v, uint64_t pba, uint64_t nblocks)
 {
     uint64_t i;
@@ -3920,13 +3960,14 @@ static void vol_free_run(invfs_volume *v, uint64_t pba, uint64_t nblocks)
     seal_dirty_mark(v, pba, end - pba);
     v->free_blocks += nblocks;
 
-    /* Give the freed space back to the zone it came from, and drop the
-     * "no run this long exists" hint: a fresh hole may satisfy a request
-     * that the last full scan rejected. Rewind the cursor so the scan
-     * actually reaches the hole instead of walking past it. */
+    /* Give the freed space back to its zone. Keep a failed-run hint when
+     * the newly merged hole is too small to satisfy the cached request.
+     * Rewind the cursor so later searches reach the freed space. */
     if (pba >= v->sb.shadow_zone_start) {
         v->shadow_free += nblocks;
-        v->shadow_fail_run = 0;
+        invalidate_failed_run(v, pba, end, v->sb.shadow_zone_start,
+                              v->sb.shadow_zone_start + v->sb.shadow_zone_blocks,
+                              &v->shadow_fail_run);
         if (pba < v->shadow_cursor) v->shadow_cursor = pba;
     } else if (v->ndev == 2 && pba >= v->st.dev0_blocks &&
                pba < v->sb.shadow_zone_start) {
@@ -3935,11 +3976,15 @@ static void vol_free_run(invfs_volume *v, uint64_t pba, uint64_t nblocks)
     } else if (v->ndev == 2 && pba >= v->arena_start &&
                pba < v->st.dev0_blocks) {
         v->arena_free += nblocks;
-        v->arena_fail_run = 0;
+        invalidate_failed_run(v, pba, end, v->arena_start,
+                              v->arena_start + v->arena_blocks,
+                              &v->arena_fail_run);
         if (pba < v->arena_cursor) v->arena_cursor = pba;
     } else if (pba >= v->sb.raw_zone_start) {
         v->raw_free += nblocks;
-        v->raw_fail_run = 0;
+        invalidate_failed_run(v, pba, end, v->sb.raw_zone_start,
+                              v->sb.raw_zone_start + v->sb.raw_zone_blocks,
+                              &v->raw_fail_run);
         if (pba < v->raw_cursor) v->raw_cursor = pba;
     }
     /* H5: freeing is the way out of the space latch -- re-evaluate */
