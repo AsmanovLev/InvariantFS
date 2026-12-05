@@ -45,10 +45,15 @@ current binary. Two separate defects made that expensive to diagnose:
 
 ## Decision
 
-1. **The map's kinds are the ABI vocabulary.** `0` recipe bytes, `1` member
-   bytes, `2` re-deflate on read, `3` zeros (`CPACK_MAP_KIND_ZERO`), `4` the
-   bytes live in `<name>!mbrblob` at `src_off` (`CPACK_MAP_KIND_BLOB`). A pack
-   may *produce* any of them; only this file may *define* one.
+1. **The map's kinds are the ABI vocabulary.** `0` inline recipe bytes, `1` member
+   bytes, `2` re-deflate on read, `3` zeros and `4` a byte range in
+   `<name>!mbrblob`. The engine assigns kinds `4` and `6` during storage.
+   Kind `6` reads a byte range from `<name>!mbrrecipe`, starting at the
+   unsigned 64-bit `src_off`. The entry's `idx` is zero. Kind `5`
+   reproduces LZNT1 STANDARD from the member's `raw_len` bytes at `src_off`.
+   The bytes at offsets 34 and 35 of the v2 entry hold the little-endian
+   offset into the encoded unit. Each entry can address one physical
+   extent of a fragmented unit.
 
 2. **A new kind comes with a new declaring magic.** One magic per "an older
    reader cannot parse this" step, no version table:
@@ -56,13 +61,16 @@ current binary. Two separate defects made that expensive to diagnose:
    | magic | kinds it may carry |
    |---|---|
    | `MRMP` (v1), `MRM2` (v2) | 0..2 — historical, still read |
-   | `MRK1` (v1), `MRK2` (v2) | 0..4 — *declares* that kinds ≥ 3 may appear |
+   | `MRK1` (v1), `MRK2` (v2) | 0..4 |
+   | `MRS1` (v1), `MRS2` (v2) | 1..4 and 6, with the same entry sizes as v1 and v2 |
+   | `MRL2` | 0..5, including LZNT1 reproduction |
+   | `MRT2` | 1..6, including LZNT1 reproduction and ranged recipe |
 
    A baseline magic carrying `kind 3` is still ACCEPTED, because that is how
    every map written between `f66ca44` and this ADR looks; refusing them would
-   strand volumes that read fine. New maps carrying any kind ≥ 3 are stamped
-   with the declaring magic at write time (`cpack_map_declare_kinds`,
-   `src/core/vol_cpack.c:2851`, called from the commit block at `:5307`).
+   strand volumes that read fine. The engine writes the declaring magic
+   before publication. It also reads early ranged maps with `MRK1/MRK2`
+   and kind `6`. A single map uses one recipe storage layout.
 
 3. **The map is the only source of truth for member layout.** `kind 4` made the
    `!mbrleaf` list redundant: it is no longer written, and a volume that still
@@ -70,6 +78,14 @@ current binary. Two separate defects made that expensive to diagnose:
    `:3711`). One invariant, one encoding.
 
 4. **Read-time interpretation does not depend on the environment.**
+   For a seekable pack, an opaque recipe larger than 64 MiB is written
+   through the ordinary ranged file writer. The engine validates the recipe
+   ranges against the sibling's size, checks the original bytes against
+   the stored recipe and members, then publishes the map before switching
+   the parent inode to the container codec. Renaming or removing the
+   container moves or removes the recipe sibling with its other siblings.
+   An older reader refuses the new map magic.
+
    `INVFS_CPACK_BLOB`/`INVFS_CPACK_LEAF` are *write* policy (`cpack_leaf_mode`,
    `:2995`; `cpack_packed_layout`, `:3043`); the read path probes the volume. A
    volume whose meaning changed with the shell would be a volume that cannot be

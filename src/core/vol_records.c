@@ -289,6 +289,7 @@ static invfs_sibling_tag g_sib_tags[MAX_SIBLING_TAGS] = {
      * packed container (vol_cpack.c, CPACK_BLOB_SUFFIX). Shape only --
      * ownership is decided by vol_name_is_container_sibling() below. */
     { "mbrblob", 7, 0 },
+    { "mbrrecipe", 9, 0 },
     /* ... and the leaf list that says which members it holds, and at what
      * offset (CPACK_LEAF_SUFFIX in vol_cpack.c). */
     { "mbrleaf", 7, 0 },

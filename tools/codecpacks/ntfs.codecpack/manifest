@@ -8,14 +8,11 @@
 # SEEKABLE (the map command): reads splice recipe + member ranges and
 # never exec the helper.
 #
-# v1 scope (the helper declines, exit 3, so the FS stores such images
-# generically): sector size != 512, $ATTRIBUTE_LIST / extension records,
-# named $DATA (ADS) on user files, compressed (LZNT1) or encrypted (EFS)
-# $DATA on user files, images > 1 TiB (WP640: was 4 GiB; the NTRC format
-# is u64 where size matters, the AST block_id wall binds above 1 TiB),
-# corrupt fixups/runlists. Sparse
-# files ARE supported (holes extract as zeros, occupy no disk bytes).
-#
+# The pack decodes standard 64 KiB LZNT1 units on 4 KiB clusters and
+# uses MRL2 to describe disk bytes it can reproduce. Named or unsupported
+# streams and unreproduced bytes stay in the recipe. Proven zero ranges are elided.
+# Unresolved MFT extents and unsupported sector geometry decline.
+
 # The helper is C11, libc only; build:
 #   cc -std=c11 -O2 -Wall -Wextra -o bin/ntfs ntfs.c
 # (tools/test-ntfs.sh does exactly this.)
@@ -25,8 +22,8 @@ type = container
 algo = 20
 codec_id = 20
 pack_version = 1
-version = 1
-min_read = 1
+version = 1.1.0
+min_read = 0.7.0-rc11
 generation = 1
 family = container
 category = primary
@@ -42,17 +39,12 @@ sniff.magic = 4E5446532020202020
 sniff.ext = ntfs
 enumerate = bin/ntfs enumerate {in} {out}
 extract = bin/ntfs extract {in} {idx} {out}
+batch = bin/ntfs extract_batch {in} {dir} {out}
 strip = bin/ntfs strip {in} {out}
 rebuild = bin/ntfs rebuild {recipe} {dir} {out}
 # WP16b: the map command makes the pack SEEKABLE (CAP_SEEK).
 map = bin/ntfs map {in} {out}
-# Opt into the FS-owned decomposition generation. This pack renders a v1
-# (MRMP) map today, so the stamp is a no-op -- but a pack that emits v2
-# without this key gets a map header whose generation is whatever the
-# pack happened to write, and a later generation bump re-decomposes
-# nothing. The engine only stamps an MRM2 header (src/core/vol_cpack.c,
-# the map-header stamp in the container sweep), so declaring it here is
-# inert for v1 and correct for v2. Matches the registry manifest.
+# The engine stamps this generation into v2 maps ahead of publication.
 decomp_gen = 1
 # estimate = sum(member usize) + 64 MiB (header-derived, never a trial run)
 estimate = bin/ntfs estimate {in}

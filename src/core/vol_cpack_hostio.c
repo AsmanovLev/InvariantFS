@@ -339,9 +339,7 @@ int cpack_hostio_cmd(const invfs_codec *c, int cmd, const char *idx,
 
     if (!g_io_on) return -1;
     if (hostio_soname(c, soname, sizeof soname) != 0) return -1;
-    /* The same RW directory the exec path grants (invfs_codec_pack_cmd's
-     * sb_dirname(out)): the command's output lives under it, and for the
-     * batch-less member path that is the member dir, never its parent. */
+    /* Single and batch extraction both get the member directory for writes. */
     rw = sb_dirname(rwbuf, sizeof rwbuf, out);
     if (!rw) return -1;
 
@@ -357,7 +355,10 @@ int cpack_hostio_cmd(const invfs_codec *c, int cmd, const char *idx,
     case INVFS_PACK_CMD_STRIP:     j.cmd = 3; break;
     case INVFS_PACK_CMD_REBUILD:   j.cmd = 4; break;
     case INVFS_PACK_CMD_MAP:       j.cmd = 5; break;
-    default: return -1;   /* batch/grandchild verbs have no v3 wire yet */
+    case INVFS_PACK_CMD_EXTRACT_BATCH:
+        j.cmd = IVPACK_CMD_EXTRACT_BATCH;
+        break;
+    default: return -1;
     }
 
     /* The containment the exec path would apply: the pack dir RO, the scratch
@@ -365,7 +366,7 @@ int cpack_hostio_cmd(const invfs_codec *c, int cmd, const char *idx,
      * the whole point. The callbacks reach the volume over the inherited
      * descriptor, which Landlock cannot and need not gate. */
     sb.pack_dir = invfs_codec_pack_host_dir(c);
-    sb.ro_path = recipe;      /* REBUILD reads the recipe; harmless otherwise */
+    sb.ro_path = recipe;      /* The batch slice is inside rw. */
     sb.rw_dir = rw;
     sb.requires = invfs_codec_pack_def(c) ? invfs_codec_pack_def(c)->requires
                                           : NULL;

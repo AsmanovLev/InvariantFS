@@ -150,7 +150,7 @@ static void child_pick(void)
 static void child_grow(void)
 {
     char dir[256], p[300];
-    uint8_t want[64], got[64];
+    uint8_t want[160 * 1024], got[160 * 1024];
     scratch_file f[1];
     FILE *o;
     size_t i, n;
@@ -163,7 +163,6 @@ static void child_grow(void)
     fwrite(want, 1, sizeof want, o);
     fclose(o);
     f[0].name = "in";
-    f[0].data = want;
     f[0].len = sizeof want;
     if (tool_scratch_grow(dir, sizeof dir, need * 4, f, 1) != 0) {
         printf("REFUSED\n");

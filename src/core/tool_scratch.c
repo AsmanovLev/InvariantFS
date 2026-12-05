@@ -410,23 +410,35 @@ int tool_tmpdir(char *dir, size_t cap, uint64_t need)
     return scratch_refuse(roots, nroots, need, NULL);
 }
 
-/* write one carried file into `dir`; 0 on success */
-static int scratch_put(const char *dir, const scratch_file *f)
+/* Copy one file without buffering it in full. The original stays intact
+ * until all files have been copied successfully. */
+static int scratch_copy(const char *from, const char *to, const scratch_file *f)
 {
-    char p[640];
-    FILE *o;
-    int n = snprintf(p, sizeof p, "%s/%s", dir, f->name);
+    char input[640], output[640];
+    uint8_t buf[64 * 1024];
+    FILE *in, *out;
+    uint64_t remaining = f->len;
+    int rc = -1;
+    int a = snprintf(input, sizeof input, "%s/%s", from, f->name);
+    int b = snprintf(output, sizeof output, "%s/%s", to, f->name);
 
-    if (n <= 0 || (size_t)n >= sizeof p) return -1;
-    o = fopen(p, "wb");
-    if (!o) return -1;
-    if (f->len && fwrite(f->data, 1, f->len, o) != f->len) {
-        fclose(o);
-        unlink(p);
-        return -1;
+    if (a <= 0 || (size_t)a >= sizeof input ||
+        b <= 0 || (size_t)b >= sizeof output) return -1;
+    in = fopen(input, "rb");
+    if (!in) return -1;
+    out = fopen(output, "wb");
+    if (!out) { fclose(in); return -1; }
+    while (remaining) {
+        size_t n = remaining > sizeof buf ? sizeof buf : (size_t)remaining;
+        if (fread(buf, 1, n, in) != n || fwrite(buf, 1, n, out) != n)
+            break;
+        remaining -= n;
     }
-    if (fclose(o) != 0) { unlink(p); return -1; }
-    return 0;
+    if (!remaining && fgetc(in) == EOF && !ferror(in)) rc = 0;
+    fclose(in);
+    if (fclose(out) != 0) rc = -1;
+    if (rc != 0) unlink(output);
+    return rc;
 }
 
 int tool_scratch_grow(char *dir, size_t cap, uint64_t need,
@@ -435,33 +447,45 @@ int tool_scratch_grow(char *dir, size_t cap, uint64_t need,
     const char *roots[SCRATCH_MAX_ROOTS];
     char rbuf[512], ndir[sizeof rbuf], p[640], old[sizeof rbuf];
     const char *chosen = NULL;
+    const uint64_t margin = scratch_margin();
+    const char *forced = getenv("INVFS_TOOL_SCRATCH");
+    uint64_t total = need;
     int nroots, i, k;
 
-    if (tool_scratch_headroom(dir, NULL, NULL) >= need + scratch_margin())
-        return 0;                 /* still fits where it is: nothing to do */
+    if (need <= UINT64_MAX - margin &&
+        tool_scratch_headroom(dir, NULL, NULL) >= need + margin)
+        return 0;
 
+    if (forced && *forced)
+        return scratch_refuse(NULL, 0, need, forced);
+    for (k = 0; k < nfiles; k++) {
+        if (files[k].len > UINT64_MAX - total) return -1;
+        total += files[k].len;
+    }
+    if (total > UINT64_MAX - margin) return -1;
     nroots = scratch_roots(rbuf, sizeof rbuf, roots, SCRATCH_MAX_ROOTS);
     for (i = 0; i < nroots; i++) {
         if (helper_root_is(roots[i], dir)) continue;  /* we are here */
         if (tool_scratch_headroom(roots[i], NULL, NULL) <
-            need + scratch_margin())
+            total + margin)
             continue;
-        if (scratch_make(roots[i], ndir, sizeof ndir, need, 0, NULL) == 0) {
+        if (scratch_make(roots[i], ndir, cap < sizeof ndir ? cap : sizeof ndir,
+                         total, 0, NULL) == 0) {
             chosen = roots[i];
             break;
         }
     }
     if (!chosen)
-        return scratch_refuse(roots, nroots, need, NULL);
+        return scratch_refuse(roots, nroots, total, NULL);
 
     for (k = 0; k < nfiles; k++) {
-        if (scratch_put(ndir, &files[k]) != 0) {
+        if (scratch_copy(dir, ndir, &files[k]) != 0) {
             for (; k >= 0; k--) {
                 snprintf(p, sizeof p, "%s/%s", ndir, files[k].name);
                 unlink(p);
             }
             rmdir(ndir);
-            return scratch_refuse(roots, nroots, need, NULL);
+            return scratch_refuse(roots, nroots, total, NULL);
         }
     }
     /* the old directory goes only once the new one holds the files */
@@ -478,7 +502,7 @@ int tool_scratch_grow(char *dir, size_t cap, uint64_t need,
     fprintf(stderr,
             "tool_tmpdir: the job grew to %llu B (+%llu B margin), which "
             "%s could not hold; scratch moved to %s\n",
-            (unsigned long long)need, (unsigned long long)scratch_margin(),
+            (unsigned long long)total, (unsigned long long)margin,
             old, ndir);
     return 0;
 }

@@ -405,4 +405,52 @@ else
     echo "  SKIP (mkfs.ext4 not installed)"
 fi
 
+echo "== leg 7: ranged recipe and packed members from ext4fs =="
+if command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null; then
+    # Nonzero free space belongs to the recipe. A compressible member
+    # keeps the decomposition within the sweep size guard.
+    python3 - "$WORK" <<'PY'
+from pathlib import Path
+from random import Random
+from sys import argv
+
+root = Path(argv[1])
+rnd = Random(17)
+for name, mib in [('ranged.ext4', 96), ('member.bin', 20)]:
+    chunk = rnd.randbytes(4096) * 256
+    with (root / name).open('wb') as f:
+        for _ in range(mib):
+            f.write(chunk)
+PY
+    mkfs.ext4 -q -F -b 4096 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 \
+        "$WORK/ranged.ext4"
+    debugfs -w -R "write $WORK/member.bin /member.bin" "$WORK/ranged.ext4" >/dev/null
+    (
+        cd "$WORK"
+        "$B/invf-mkfs" ranged-volume.img 0.6 >/dev/null
+        "$B/invf-cp" ranged-volume.img ranged.ext4 ranged.ext4 >/dev/null
+        INVFS_CPACK_LEAF=1 INVFS_DEBUG_PACKS=1 "$B/invf-sweep" ranged-volume.img \
+            > ranged-sweep.log 2>&1
+        grep -q 'stored ranged recipe' ranged-sweep.log
+        "$B/invf-cat" ranged-volume.img 'ranged.ext4!mbrmap' > ranged-map.bin
+        python3 - <<'PY'
+import struct
+from pathlib import Path
+
+blob = Path('ranged-map.bin').read_bytes()
+assert blob[:4] in (b'MRS1', b'MRS2'), blob[:4]
+base, step = (8, 29) if blob[:4] == b'MRS1' else (12, 40)
+n = struct.unpack_from('<I', blob, 4)[0]
+kinds = {blob[base + i * step + 16] for i in range(n)}
+assert {4, 6} <= kinds, kinds
+PY
+        INVFS_CODECPACKS="$WORK/nopacks" INVFS_CODECPACKS_SYS=0 \
+            "$B/invf-cat" ranged-volume.img ranged.ext4 > ranged-out.ext4
+        cmp ranged.ext4 ranged-out.ext4
+        "$B/invf-fsck" ranged-volume.img | grep -q '^OK$'
+    )
+else
+    echo "  SKIP (mkfs.ext4 or debugfs not installed)"
+fi
+
 echo "PASS: cpack map consolidation"

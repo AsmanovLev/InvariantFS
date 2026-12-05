@@ -292,7 +292,107 @@ mkntfs "$WORK/ref" big5g.img 32 5368709120 0x640 16 \
 mkntfs "$WORK/ref" big2t.img 32 2199023255552 0x640 16 \
     f1.bin:rand:4096 f2.bin:rand:12288
 mkntfs "$WORK/ref" life128m.img 32 134217728 0x640 16 \
-    t1.txt:text:41943040 r1.bin:rand:41943040 p1.bin:pat:20971520
+    t1.txt:text:25165824 r1.bin:rand:25165824 p1.bin:pat:8388608
+# Keep the recipe above the ranged-storage threshold even with verified
+# zero elision. This data is past the last member extent.
+python3 - "$WORK/ref/life128m.img" <<'PYJUNK'
+from pathlib import Path
+from random import Random
+from sys import argv
+
+chunk = Random(640).randbytes(4096) * 256
+with Path(argv[1]).open("r+b") as f:
+    f.seek(16 * 4096 + (56 << 20))
+    remaining = (128 << 20) - f.tell()
+    while remaining:
+        take = min(len(chunk), remaining)
+        f.write(chunk[:take])
+        remaining -= take
+PYJUNK
+
+echo "== [L0c] native LZNT1 wire format, fragmented reproduction and fallback =="
+mkdir "$WORK/cu-members"
+python3 - "$WORK" <<'PYCU'
+from pathlib import Path
+from random import Random
+from struct import pack
+from sys import argv, path
+
+root = Path(argv[1])
+path.insert(0, str(root))
+from mkntfs import CS, REC, attr_pad, boot, data_attr, filename_attr, record
+
+first = Random(4292).randbytes(CS)
+chunk = pack("<HBBH", 0xB003, 2, 65, 4092)
+wire = pack("<H", 0x3FFF) + first + chunk * 15
+canonical = first + b"A" * (15 * CS)
+fallback = pack("<H", 0x3FFF) + b"A" * CS + chunk * 15
+assert CS < len(wire) < 2 * CS and len(fallback) < 2 * CS
+runs = b"".join((b"\x11\x01\x20", b"\x11\x01\x05", b"\x01\x0e",
+                 b"\x11\x02\x03", b"\x01\x0e", b"\0"))
+attr = attr_pad(pack("<IIBBHHHQQHHIQQQQ", 0x80, (72 + len(runs) + 7) & ~7,
+                     1, 0, 0, 1, 1, 0, 31, 72, 4, 0,
+                     32 * CS, 32 * CS, 32 * CS, 4 * CS) + runs)
+def attr_list(refs):
+    items = b"".join(pack("<IHBBQQH", 0x80, 32, 0, 0, vcn,
+                          (1 << 48) | rn, 1) + bytes(6) for vcn, rn in refs)
+    return pack("<IIBBHHHIHBB", 0x20, 24 + len(items), 0, 0, 0, 0, 2,
+                len(items), 24, 0, 0) + items
+
+mft = bytearray(32 * REC)
+mft[:REC] = record(1, [attr_list([(0, 0), (4, 1)]), data_attr(4, 4, 32 * REC)])
+mft_ext = bytearray(data_attr(24, 4, 32 * REC))
+mft_ext[16:32] = pack("<QQ", 4, 7)
+mft_ext_record = bytearray(record(1, [mft_ext]))
+mft_ext_record[32:40] = pack("<Q", 1 << 48)
+mft[REC:2*REC] = mft_ext_record
+mft[16 * REC:17 * REC] = record(1, [filename_attr("cu.bin"), attr])
+alist = attr_list([(0, 17), (1, 18)])
+mft[17 * REC:18 * REC] = record(1, [filename_attr("multi.bin"), alist,
+                                  data_attr(48, 1, 2 * CS)])
+extra = bytearray(data_attr(50, 1, 2 * CS))
+extra[16:32] = pack("<QQ", 1, 1)
+extension = bytearray(record(1, [extra]))
+extension[32:40] = pack("<Q", (1 << 48) | 17)
+mft[18 * REC:19 * REC] = extension
+with (root / "ref/cu.ntfs").open("wb") as f:
+    for off, data in [(0, boot()), (4*CS, mft[:16*REC]), (24*CS, mft[16*REC:]),
+                      (32*CS, wire[:CS]),
+                      (37*CS, wire[CS:]), (40*CS, fallback), (42*CS - 5, b"slack"),
+                      (48*CS, b"F"*CS), (50*CS, b"S"*CS)]:
+        f.seek(off)
+        f.write(data)
+    f.truncate(2 << 20)
+(root / "cu-expect").write_bytes(canonical + b"A" * (16 * CS))
+(root / "multi-expect").write_bytes(b"F"*CS + b"S"*CS)
+PYCU
+$NTFS enumerate "$WORK/ref/cu.ntfs" "$WORK/cu-table"
+$NTFS extract_batch "$WORK/ref/cu.ntfs" "$WORK/cu-table" "$WORK/cu-members"
+cmp "$WORK/cu-expect" "$WORK/cu-members/16" || fail "L0c decoded member"
+cmp "$WORK/multi-expect" "$WORK/cu-members/17" || fail "L0c attribute list extents"
+$NTFS strip "$WORK/ref/cu.ntfs" "$WORK/cu-recipe"
+$NTFS map "$WORK/ref/cu.ntfs" "$WORK/cu-map" "$WORK/cu-recipe"
+$NTFS map "$WORK/ref/cu.ntfs" "$WORK/cu-direct-map"
+cmp "$WORK/cu-map" "$WORK/cu-direct-map" || fail "L0c map from recipe differs"
+$NTFS rebuild "$WORK/cu-recipe" "$WORK/cu-members" "$WORK/cu-rebuilt"
+cmp "$WORK/ref/cu.ntfs" "$WORK/cu-rebuilt" || fail "L0c image round trip"
+python3 - "$WORK/cu-map" <<'PYCU'
+from pathlib import Path
+from struct import unpack_from
+from sys import argv
+
+b = Path(argv[1]).read_bytes()
+assert b[:4] == b"MRL2"
+n, = unpack_from("<I", b, 4)
+assert len(b) == 12 + 40*n
+entries = [unpack_from("<QQBIQIBH", b, 12 + 40*i) for i in range(n)]
+hits = [e for e in entries if e[2] == 5]
+assert [e[-1] for e in hits] == [0, 4096], hits
+assert any(off <= 40*4096 and off+ln >= 42*4096 and kind == 0
+           for off, ln, kind, *_ in entries), "noncanonical unit was not kept"
+assert any(e[2] == 3 for e in entries), "zero ranges not emitted"
+PYCU
+ok "L0c: MFT and file attribute extents, LZNT1 and fallback rebuild bit-exactly"
 
 echo "== [L0] fixture validity through the real pack =="
 $NTFS enumerate "$WORK/ref/small.img" "$WORK/enum0.txt" \
@@ -318,10 +418,12 @@ echo "== [L3] 128 MiB lifecycle: sweep, rebuild, fsck, unlink =="
 $B/invf-mkfs wp640-vol.img 1 >/dev/null || fail "mkfs"
 $B/invf-cp wp640-vol.img "$WORK/ref/life128m.img" disk.ntfs >/dev/null \
     || fail "cp image"
-INVFS_DEBUG_PACKS=1 $B/invf-sweep wp640-vol.img > "$WORK/sweep.log" 2>&1 \
+INVFS_CPACK_HOSTIO=0 INVFS_DEBUG_PACKS=1 $B/invf-sweep wp640-vol.img > "$WORK/sweep.log" 2>&1 \
     || fail "sweep"
 grep -q "ntfs (codecpack)" "$WORK/sweep.log" \
     || fail "sweep log does not name the ntfs lane"
+grep -q "stored ranged recipe" "$WORK/sweep.log" \
+    || fail "large recipe was not written as a ranged sibling"
 # 128 MiB is under the default 256 MiB cap, so this leg must have taken the
 # untouched whole-file path: the streaming marker must NOT appear here (L3p
 # asserts the other direction on the same fixture).
@@ -346,11 +448,13 @@ echo "== [L3p] WP641 streaming admission == whole-file path (byte parity) =="
 $B/invf-mkfs wp640-str.img 1 >/dev/null || fail "parity mkfs"
 $B/invf-cp wp640-str.img "$WORK/ref/life128m.img" disk.ntfs >/dev/null \
     || fail "parity cp"
-INVFS_DEBUG_PACKS=1 INVFS_SWEEP_MAX_FILE=1024 \
+INVFS_CPACK_HOSTIO=0 INVFS_DEBUG_PACKS=1 INVFS_SWEEP_MAX_FILE=1024 \
     $B/invf-sweep wp640-str.img > "$WORK/sweep-str.log" 2>&1 \
     || fail "streaming sweep"
 grep -q "ntfs (codecpack)" "$WORK/sweep-str.log" \
     || fail "streaming sweep did not name the ntfs lane"
+grep -q "stored ranged recipe" "$WORK/sweep-str.log" \
+    || fail "streaming admission did not write the ranged recipe"
 # Which admission ran is not visible in the pack's own output (both paths
 # run the same pack commands), so the engine announces it: the streaming
 # branch prints this marker, the whole-file branch cannot (it never maps a
@@ -533,8 +637,8 @@ mkntfs "$BS" big16.img 256 17179869184 0x641 80 \
             MARK="$MARK $(basename "$lf")"
         fi
     done
-    if [ "$NM" = 202 ]; then
-        ok "L4: decomposed by the container lane: 200 members + table + map"
+    if [ "$NM" = 202 ] || [ "$NM" = 203 ]; then
+        ok "L4: decomposed by the container lane: 200 members + map metadata"
         [ -n "$MARK" ] \
             || fail "L4: decomposed with no streaming-admission marker in either log -- neither the offline sweep nor the daemon stated which admission ran (see $BS/sweep.log, $BS/fuse.log)"
         ok "L4: admission was STREAMING (ranged pin + mmap):$MARK"

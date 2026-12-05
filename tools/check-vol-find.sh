@@ -118,26 +118,26 @@ src/cli/tz_registry_test.c:178:SKIP
 src/cli/why.c:116:SKIP   # inspector: a miss aborts; the layout measurement needs the row, or there is nothing to report
 src/cli/window_test.c:176:SKIP
 src/cli/write_create_path_test.c:248:SKIP
-src/core/vol_cpack.c:405:ACTS   # mat_copy_one: a missing pack member declines the whole staging (fail closed, no partial exec dir)
-src/core/vol_cpack.c:2809:SKIP   # leaf list: absent means the historical per-inode layout, not a failure (cpack_leaf_parse returns 0)
-src/core/vol_cpack.c:3494:SKIP   # member read: a miss aborts the slice
-src/core/vol_cpack.c:3710:SKIP   # guard layout probe: '<name>!mbrblob' absent means the per-inode form, so the guard reads members as inodes
-src/core/vol_cpack.c:3985:SKIP   # map load: miss declines the load
-src/core/vol_cpack.c:3986:SKIP   # map load: miss declines the load
-src/core/vol_cpack.c:4034:SKIP   # map load: the payload-sibling probe moved ABOVE the validate (a kind-4 entry bounds itself against the sibling's length), and an absent blob still means per-member inodes, moff stays NULL
-src/core/vol_cpack.c:4154:SKIP   # map-gen probe: miss means no map (gen 0)
-src/core/vol_cpack.c:4155:SKIP   # map-gen probe: unreadable map degrades to gen 0
-src/core/vol_cpack.c:4752:SKIP   # leftover-sibling check: absent means nothing to purge (moved below the pin copy: the streamed read must not race the purge it precedes)
-src/core/vol_cpack.c:5641:SKIP   # member sniff: miss skips the member
-src/core/vol_cpack.c:5751:SKIP   # re-decompose identity guard: mismatch declines
-src/core/vol_cpack.c:5766:SKIP   # nested purge probe: absent/unreadable skips the purge
-src/core/vol_cpack.c:5767:SKIP   # nested purge probe: same lookup for the read
-src/core/vol_cpack.c:5771:SKIP   # nested purge per member: absent means nothing to purge
-src/core/vol_cpack.c:5792:SKIP   # size pre-scan: miss fails the read, skips the total
-src/core/vol_cpack.c:5850:ACTS   # member table: miss aborts with error
-src/core/vol_cpack.c:5878:SKIP   # rebuild layout probe: absent blob means per-member inodes
-src/core/vol_cpack.c:5921:ACTS   # member rebuild: miss aborts with error
-src/core/vol_cpack.c:5422:SKIP   # member commit (streamed): the member inode is looked up after vol_write_commit(), which does not hand its id back, so a miss means the commit failed and the container is abandoned
+src/core/vol_cpack.c:406:ACTS   # mat_copy_one: a missing pack member declines the whole staging (fail closed, no partial exec dir)
+src/core/vol_cpack.c:2871:SKIP   # leaf list: absent means the historical per-inode layout, not a failure (cpack_leaf_parse returns 0)
+src/core/vol_cpack.c:3568:SKIP   # member read: a miss aborts the slice
+src/core/vol_cpack.c:3811:SKIP   # guard layout probe: '<name>!mbrblob' absent means the per-inode form, so the guard reads members as inodes
+src/core/vol_cpack.c:4090:SKIP   # map load: miss declines the load
+src/core/vol_cpack.c:4091:SKIP   # map load: miss declines the load
+src/core/vol_cpack.c:4152:SKIP   # map load: the payload-sibling probe moved ABOVE the validate (a kind-4 entry bounds itself against the sibling's length), and an absent blob still means per-member inodes, moff stays NULL
+src/core/vol_cpack.c:4274:SKIP   # map-gen probe: miss means no map (gen 0)
+src/core/vol_cpack.c:4275:SKIP   # map-gen probe: unreadable map degrades to gen 0
+src/core/vol_cpack.c:4882:SKIP   # leftover-sibling check: absent means nothing to purge (moved below the pin copy: the streamed read must not race the purge it precedes)
+src/core/vol_cpack.c:5798:SKIP   # member sniff: miss skips the member
+src/core/vol_cpack.c:5908:SKIP   # re-decompose identity guard: mismatch declines
+src/core/vol_cpack.c:5923:SKIP   # nested purge probe: absent/unreadable skips the purge
+src/core/vol_cpack.c:5924:SKIP   # nested purge probe: same lookup for the read
+src/core/vol_cpack.c:5928:SKIP   # nested purge per member: absent means nothing to purge
+src/core/vol_cpack.c:5949:SKIP   # size pre-scan: miss fails the read, skips the total
+src/core/vol_cpack.c:6013:ACTS   # member table: miss aborts with error
+src/core/vol_cpack.c:6041:SKIP   # rebuild layout probe: absent blob means per-member inodes
+src/core/vol_cpack.c:6084:ACTS   # member rebuild: miss aborts with error
+src/core/vol_cpack.c:5546:SKIP   # member commit (streamed): the member inode is looked up after vol_write_commit(), which does not hand its id back, so a miss means the commit failed and the container is abandoned
 src/core/vol_exer.c:267:ACTS
 src/core/vol_heat.c:687:SKIP
 src/core/vol_png.c:1247:SKIP

@@ -82,6 +82,10 @@ typedef struct ivpack_desc {
     uint32_t flags;
 } ivpack_desc;
 
+/* Batch passes the enumeration table as mbr_dir and the output directory
+ * as out_path. Only packs declaring batch receive this command. */
+#define IVPACK_CMD_EXTRACT_BATCH 6
+
 /* Containerpack command arguments */
 typedef struct ivpack_container_args {
     int cmd;                    /* 1=ENUMERATE, 2=EXTRACT, 3=STRIP, 4=REBUILD, 5=MAP */
