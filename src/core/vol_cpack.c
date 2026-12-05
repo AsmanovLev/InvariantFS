@@ -2428,8 +2428,8 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
         ent_wire = CPACK_MAP_ENT_WIRE;
         base = 8;
     } else {
-        if (why) *why = "unknown map magic; this build reads MRMP/MRM2, "
-                        "MRK1/MRK2, MRS1/MRS2 and MRL2/MRT2";
+        if (why) *why = "does not start with a magic this build knows; "
+                        "reads MRMP/MRM2, MRK1/MRK2, MRS1/MRS2 and MRL2/MRT2";
         return -1;
     }
     memcpy(&count, blob + 4, 4);   /* LE by the host convention (invarifs.h) */
@@ -2655,15 +2655,21 @@ static size_t cpack_map_to_blob_layout(uint8_t *mapb, size_t map_len,
         const cpack_member *mm;
         uint8_t *p;
         size_t mp;
-        if (e[i].kind != CPACK_MAP_KIND_MEMBER) continue;
+        if (e[i].kind != CPACK_MAP_KIND_MEMBER &&
+            e[i].kind != CPACK_MAP_KIND_LZNT1) continue;
         mm = cpack_member_find(msort, nmem, e[i].idx);
         if (!mm) continue;
         mp = (size_t)(mm - msort);
         if (loff[mp] == UINT64_MAX) continue;   /* still its own inode */
-        e[i].kind = CPACK_MAP_KIND_BLOB;
         e[i].src_off += loff[mp];
         p = mapb + base + i * ent_wire;
-        p[16] = CPACK_MAP_KIND_BLOB;            /* kind */
+        if (e[i].kind == CPACK_MAP_KIND_MEMBER) {
+            e[i].kind = CPACK_MAP_KIND_BLOB;
+            p[16] = CPACK_MAP_KIND_BLOB;        /* kind */
+        } else {
+            e[i].strategy = 1;                  /* !mbrblob-absolute */
+            p[36] = 1;
+        }
         memcpy(p + 21, &e[i].src_off, 8);       /* src_off: the blob offset */
         conv++;
     }
@@ -2912,6 +2918,16 @@ typedef struct {
     uint64_t len;
 } cpack_blob_range;
 
+static int cpack_blob_range_cmp(const void *a, const void *b)
+{
+    uint64_t oa = ((const cpack_blob_range *)a)->off;
+    uint64_t ob = ((const cpack_blob_range *)b)->off;
+    if (oa != ob) return oa < ob ? -1 : 1;
+    uint64_t la = ((const cpack_blob_range *)a)->len;
+    uint64_t lb = ((const cpack_blob_range *)b)->len;
+    return la < lb ? -1 : la > lb ? 1 : 0;
+}
+
 
 /* Validate a parsed map against the container's shape: entries must exactly
  * partition [0, container_size) (sorted, contiguous, no overlap), RECIPE
@@ -3000,13 +3016,25 @@ static int cpack_map_validate(const cpack_map_ent *e, size_t n,
             if (e[i].kind == CPACK_MAP_KIND_LZNT1) {
                 uint32_t skip = e[i].level | ((uint32_t)e[i].mem_level << 8);
                 size_t mp = (size_t)(mm - mem_sorted);
-                if (e[i].engine != 0 || e[i].strategy || e[i].window_bits ||
+                if (e[i].engine > 1 || e[i].strategy > 1 ||
+                    e[i].window_bits < 0 || e[i].window_bits > 1 ||
                     !e[i].raw_len || e[i].raw_len > INVFS_LZNT1_UNIT ||
-                    e[i].src_off > mm->usize ||
-                    e[i].raw_len > mm->usize - e[i].src_off ||
-                    e[i].len > INVFS_LZNT1_BOUND - skip || seen[mp] == 2)
+                    (e[i].window_bits && e[i].raw_len >= INVFS_LZNT1_UNIT) ||
+                    e[i].len > INVFS_LZNT1_BOUND - skip)
                     MV_FAIL("invalid LZNT1 source range or parameters");
-                seen[mp] = 1;
+                if (e[i].strategy) {
+                    if (!blob_size || e[i].src_off > blob_size ||
+                        e[i].raw_len > blob_size - e[i].src_off ||
+                        seen[mp] == 1)
+                        MV_FAIL("invalid packed LZNT1 source range");
+                    seen[mp] = 2;
+                } else {
+                    if (e[i].src_off > mm->usize ||
+                        e[i].raw_len > mm->usize - e[i].src_off ||
+                        seen[mp] == 2)
+                        MV_FAIL("invalid LZNT1 source range or parameters");
+                    seen[mp] = 1;
+                }
             } else if (e[i].kind == CPACK_MAP_KIND_REPRO) {
                 /* the raw cluster must exist; the encoded length can only be
                  * proven at read time, and a mismatch is a loud -1 there */
@@ -3058,15 +3086,8 @@ static int cpack_map_validate(const cpack_map_ent *e, size_t n,
      * for another's container offset. Sorted by offset, an adjacent overlap is
      * the whole test. */
     if (nbr > 1) {
-        size_t a, b;
-        for (a = 1; a < nbr; a++) {          /* insertion sort: nbr is small
-                                              * (a leaf count), and this runs
-                                              * once per load */
-            cpack_blob_range t = br[a];
-            b = a;
-            while (b > 0 && br[b - 1].off > t.off) { br[b] = br[b - 1]; b--; }
-            br[b] = t;
-        }
+        size_t a;
+        qsort(br, nbr, sizeof *br, cpack_blob_range_cmp);
         for (a = 1; a < nbr; a++)
             if (br[a].off < br[a - 1].off + br[a - 1].len)
                 MV_FAIL("two kind-4 entries name the same payload bytes");
@@ -3633,13 +3654,17 @@ static int cpack_map_serve(invfs_volume *v, const char *name,
             }
         } else if (en->kind == CPACK_MAP_KIND_LZNT1) {
             uint8_t raw[INVFS_LZNT1_UNIT], encoded[INVFS_LZNT1_BOUND];
-            size_t encoded_len;
+            size_t encoded_len, in_len = en->window_bits ? sizeof raw : en->raw_len;
             uint64_t pos = (en->level | ((uint32_t)en->mem_level << 8)) + rel;
             if (cpack_member_read(v, name, mem, nmem, moff, blob_ino,
-                                  UINT64_MAX, en->idx, en->src_off,
+                                  en->strategy ? en->src_off : UINT64_MAX,
+                                  en->idx, en->strategy ? 0 : en->src_off,
                                   raw, en->raw_len) != 0)
                 return -1;
-            encoded_len = invfs_lznt1_encode(raw, en->raw_len, encoded, sizeof encoded);
+            if (en->window_bits)
+                memset(raw + en->raw_len, 0, sizeof raw - en->raw_len);
+            encoded_len = invfs_lznt1_encode_ex(raw, in_len, encoded,
+                                                sizeof encoded, en->engine);
             if (pos > encoded_len || take > encoded_len - pos) return -1;
             memcpy(dst + done, encoded + (size_t)pos, take);
         } else if (en->kind == CPACK_MAP_KIND_REPRO) {
@@ -5348,29 +5373,20 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         cpack_member *msort = cpack_members_sorted(mem, nmem);
         uint8_t *head = (uint8_t *)malloc(CPACK_LEAF_HEAD);
         uint64_t *loff = NULL;      /* blob offset per idx-sorted member */
-        uint8_t *sources = (uint8_t *)calloc(nmem, 1);
         size_t nleaf = 0;
         uint64_t total = 0;
         invfs_wsession *wss = NULL;
         int bad = 0;
 
         loff = (uint64_t *)malloc((nmem ? nmem : 1) * sizeof *loff);
-        if (!msort || !head || !loff || !sources) {
+        if (!msort || !head || !loff) {
             fprintf(stderr, "sweep: %s: member layout alloc failed\n",
                     pc->name);
-            free(msort); free(head); free(loff); free(sources);
+            free(msort); free(head); free(loff);
             vol_transcode_abort(v, name);
             goto out;
         }
         for (i = 0; i < nmem; i++) loff[i] = UINT64_MAX;
-        for (i = 0; i < nments; i++) {
-            uint8_t kind = ments[i].kind;
-            if (kind == CPACK_MAP_KIND_MEMBER || kind == CPACK_MAP_KIND_REPRO ||
-                kind == CPACK_MAP_KIND_LZNT1) {
-                const cpack_member *m = cpack_member_find(msort, nmem, ments[i].idx);
-                if (m) sources[m - msort] |= kind == CPACK_MAP_KIND_MEMBER ? 1 : 2;
-            }
-        }
         cpack_blob_name(bn, sizeof bn, name);
         for (i = 0; i < nmem && !bad; i++) {
             const cpack_member *m = &msort[i];
@@ -5378,7 +5394,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
             uint8_t *mb = NULL, *win = NULL;
             FILE *mf = NULL;
             size_t mlen = 0;
-            int leaf = !def->map || sources[i] == 1;
+            int leaf = 1;
 
             snprintf(pm, sizeof pm, "%s/%u", pmdir, m->idx);
             mlen = (size_t)m->usize;
@@ -5515,7 +5531,6 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         free(msort);
         free(head);
         free(loff);
-        free(sources);
         if (bad) {
             fprintf(stderr, "sweep: %s: packed layout failed (%s)\n",
                     pc->name, bn);

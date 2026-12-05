@@ -310,7 +310,7 @@ with Path(argv[1]).open("r+b") as f:
         remaining -= take
 PYJUNK
 
-echo "== [L0c] native LZNT1 wire format, fragmented reproduction and fallback =="
+echo "== [L0c] native LZNT1 wire format, dual-engine, comp_unit=0 and blob sweep =="
 mkdir "$WORK/cu-members"
 python3 - "$WORK" <<'PYCU'
 from pathlib import Path
@@ -322,17 +322,92 @@ root = Path(argv[1])
 path.insert(0, str(root))
 from mkntfs import CS, REC, attr_pad, boot, data_attr, filename_attr, record
 
+def ntfs3g_comp(raw):
+    # Matches engine 1 (0x1e35a7bd, 14-bit, chain=24, nice=18, lazy=16, stop_rem=3)
+    res = bytearray()
+    for off in range(0, len(raw), 4096):
+        c = raw[off:off+4096]; n = len(c)
+        head = [-1]*16384; prev = [-1]*n; ins = [-1]
+        def hfn(p):
+            v = c[p] | (c[p+1]<<8) | (c[p+2]<<16)
+            return ((v * 0x1e35a7bd) & 0xFFFFFFFF) >> 18
+        def ensure(pos):
+            if pos > ins[0] and pos + 3 <= n:
+                for q in range(ins[0]+1, pos+1):
+                    hq = hfn(q); prev[q] = head[hq]; head[hq] = q
+                ins[0] = pos
+        def fm(pos):
+            if pos + 3 >= n: return 0, 0
+            sh = 12; t = pos - 1
+            if pos > 0:
+                while t >= 0x10: t >>= 1; sh -= 1
+            md = 1 << (16 - sh); ml_cap = min((1 << sh) + 2, n - pos)
+            idx = head[hfn(pos)]
+            while idx >= pos: idx = prev[idx]
+            bl = 0; bd = 0; steps = 0
+            while idx >= 0 and steps < 24:
+                d = pos - idx
+                if d > md: break
+                if c[idx] == c[pos] and c[idx+(1%d)] == c[pos+1] and c[idx+(2%d)] == c[pos+2]:
+                    ml = 3
+                    while ml < ml_cap and c[idx+(ml%d)] == c[pos+ml]: ml += 1
+                    if ml > bl:
+                        bl = ml; bd = d
+                        if ml >= 18 or ml == ml_cap: break
+                idx = prev[idx]; steps += 1
+            return bl, bd
+        out = bytearray(); p = 0; aborted = False
+        while p < n:
+            tp = len(out)
+            if n == 4096 and tp >= 4094: aborted = True; break
+            out.append(0); tag = 0
+            for bit in range(8):
+                if p >= n: break
+                if p + 3 >= n:
+                    if n == 4096 and len(out) >= 4093: aborted = True; break
+                    out.append(c[p]); p += 1; continue
+                ensure(p); bl, bd = fm(p); lazy = False
+                if 3 <= bl <= 16 and p + 4 < n:
+                    ensure(p+1); bl2, _ = fm(p+1)
+                    if bl2 >= bl + 1: lazy = True
+                if bl >= 3 and not lazy:
+                    sh = 12; t = p - 1
+                    if p > 0:
+                        while t >= 0x10: t >>= 1; sh -= 1
+                    if n == 4096 and len(out) + 1 >= 4094: aborted = True; break
+                    tag |= (1 << bit); out += pack("<H", ((bd-1)<<sh)|(bl-3))
+                    p += bl; ensure(min(p-1, n-3))
+                else:
+                    if n == 4096 and len(out) >= 4094: aborted = True; break
+                    out.append(c[p]); p += 1
+            if aborted: break
+            out[tp] = tag
+        if aborted or (n == 4096 and len(out) >= 4094):
+            res += pack("<H", 0x3000|(n-1)) + c
+        else:
+            res += pack("<H", 0xB000|(len(out)-1)) + out
+    return bytes(res)
+
 first = Random(4292).randbytes(CS)
 chunk = pack("<HBBH", 0xB003, 2, 65, 4092)
 wire = pack("<H", 0x3FFF) + first + chunk * 15
 canonical = first + b"A" * (15 * CS)
-fallback = pack("<H", 0x3FFF) + b"A" * CS + chunk * 15
-assert CS < len(wire) < 2 * CS and len(fallback) < 2 * CS
+# Engine 1 test CU: contains overlapping RLE + lazy match at byte 0..5 so engine 0 & 1 differ!
+pat_e1 = (b"XYZ" + b"Q"*20 + b"XYZ" + b"Q"*20 + bytes(range(256))) * 250
+plain_e1 = pat_e1[:16 * CS]
+wire_e1 = ntfs3g_comp(plain_e1)
+# Append 0x0000 terminator only if space in 15 clusters
+assert len(wire_e1) < 15 * CS
+assert CS < len(wire) < 2 * CS
+e1_cl = (len(wire_e1) + CS - 1) // CS
+# Compressed file cu.bin has 3 CUs: CU0=engine0 fragmented, CU1=engine1, CU2=raw_CU (mixed kind4+kind5!)
+raw_cu_data = Random(9911).randbytes(16 * CS)
 runs = b"".join((b"\x11\x01\x20", b"\x11\x01\x05", b"\x01\x0e",
-                 b"\x11\x02\x03", b"\x01\x0e", b"\0"))
+                 bytes([0x11, e1_cl, 0x03]), bytes([0x01, 16 - e1_cl]),
+                 b"\x11\x10\x18", b"\0"))
 attr = attr_pad(pack("<IIBBHHHQQHHIQQQQ", 0x80, (72 + len(runs) + 7) & ~7,
-                     1, 0, 0, 1, 1, 0, 31, 72, 4, 0,
-                     32 * CS, 32 * CS, 32 * CS, 4 * CS) + runs)
+                     1, 0, 0, 1, 1, 0, 47, 72, 4, 0,
+                     48 * CS, 48 * CS, 48 * CS, (2 + e1_cl + 16) * CS) + runs)
 def attr_list(refs):
     items = b"".join(pack("<IHBBQQH", 0x80, 32, 0, 0, vcn,
                           (1 << 48) | rn, 1) + bytes(6) for vcn, rn in refs)
@@ -349,27 +424,48 @@ mft[REC:2*REC] = mft_ext_record
 mft[16 * REC:17 * REC] = record(1, [filename_attr("cu.bin"), attr])
 alist = attr_list([(0, 17), (1, 18)])
 mft[17 * REC:18 * REC] = record(1, [filename_attr("multi.bin"), alist,
-                                  data_attr(48, 1, 2 * CS)])
-extra = bytearray(data_attr(50, 1, 2 * CS))
+                                  data_attr(56, 1, 2 * CS)])
+extra = bytearray(data_attr(58, 1, 2 * CS))
 extra[16:32] = pack("<QQ", 1, 1)
 extension = bytearray(record(1, [extra]))
 extension[32:40] = pack("<Q", (1 << 48) | 17)
 mft[18 * REC:19 * REC] = extension
+# Inherited AF_COMPRESSED with comp_unit=0 (must enumerate as normal uncompressed member!)
+cu0_data = Random(7733).randbytes(3 * CS)
+cu0_attr = bytearray(data_attr(60, 3, len(cu0_data)))
+cu0_attr[12:14] = pack("<H", 1)  # AF_COMPRESSED, comp_unit stays 0
+mft[19 * REC:20 * REC] = record(1, [filename_attr("cu0.bin"), bytes(cu0_attr)])
+# Partial EOF CU (9235 B) compressed as 64 KiB zero-padded buffer (pad64=1, window_bits=1)
+plain_eof = Random(5151).randbytes(CS) + b"B" * (CS + 1043)
+wire_eof64 = ntfs3g_comp(plain_eof + b"\x00" * (16 * CS - len(plain_eof)))
+assert len(wire_eof64) <= 2 * CS
+eof_runs = b"\x11\x02\x50\x01\x0e\x00"
+eof_attr = attr_pad(pack("<IIBBHHHQQHHIQQQQ", 0x80, (72 + len(eof_runs) + 7) & ~7,
+                         1, 0, 0, 1, 1, 0, 15, 72, 4, 0,
+                         16 * CS, len(plain_eof), len(plain_eof), 2 * CS) + eof_runs)
+mft[20 * REC:21 * REC] = record(1, [filename_attr("cu_eof.bin"), eof_attr])
 with (root / "ref/cu.ntfs").open("wb") as f:
     for off, data in [(0, boot()), (4*CS, mft[:16*REC]), (24*CS, mft[16*REC:]),
-                      (32*CS, wire[:CS]),
-                      (37*CS, wire[CS:]), (40*CS, fallback), (42*CS - 5, b"slack"),
-                      (48*CS, b"F"*CS), (50*CS, b"S"*CS)]:
+                      (32*CS, wire[:CS]), (37*CS, wire[CS:]),
+                      (40*CS, wire_e1),
+                      (64*CS, raw_cu_data),
+                      (80*CS, wire_eof64),
+                      (56*CS, b"\x80F"*(CS//2)), (58*CS, b"\x80S"*(CS//2)),
+                      (60*CS, cu0_data)]:
         f.seek(off)
         f.write(data)
     f.truncate(2 << 20)
-(root / "cu-expect").write_bytes(canonical + b"A" * (16 * CS))
-(root / "multi-expect").write_bytes(b"F"*CS + b"S"*CS)
+(root / "cu-expect").write_bytes(canonical + plain_e1 + raw_cu_data)
+(root / "multi-expect").write_bytes(b"\x80F"*(CS//2) + b"\x80S"*(CS//2))
+(root / "cu0-expect").write_bytes(cu0_data)
+(root / "cueof-expect").write_bytes(plain_eof)
 PYCU
 $NTFS enumerate "$WORK/ref/cu.ntfs" "$WORK/cu-table"
 $NTFS extract_batch "$WORK/ref/cu.ntfs" "$WORK/cu-table" "$WORK/cu-members"
 cmp "$WORK/cu-expect" "$WORK/cu-members/16" || fail "L0c decoded member"
 cmp "$WORK/multi-expect" "$WORK/cu-members/17" || fail "L0c attribute list extents"
+cmp "$WORK/cu0-expect" "$WORK/cu-members/19" || fail "L0c comp_unit=0 member"
+cmp "$WORK/cueof-expect" "$WORK/cu-members/20" || fail "L0c pad64 EOF CU member"
 $NTFS strip "$WORK/ref/cu.ntfs" "$WORK/cu-recipe"
 $NTFS map "$WORK/ref/cu.ntfs" "$WORK/cu-map" "$WORK/cu-recipe"
 $NTFS map "$WORK/ref/cu.ntfs" "$WORK/cu-direct-map"
@@ -385,14 +481,27 @@ b = Path(argv[1]).read_bytes()
 assert b[:4] == b"MRL2"
 n, = unpack_from("<I", b, 4)
 assert len(b) == 12 + 40*n
-entries = [unpack_from("<QQBIQIBH", b, 12 + 40*i) for i in range(n)]
-hits = [e for e in entries if e[2] == 5]
-assert [e[-1] for e in hits] == [0, 4096], hits
-assert any(off <= 40*4096 and off+ln >= 42*4096 and kind == 0
-           for off, ln, kind, *_ in entries), "noncanonical unit was not kept"
+entries = [unpack_from("<QQBIQIBBBbB1x", b, 12 + 40*i) for i in range(n)]
+hits = [e for e in entries if e[2] == 5 and e[3] == 16]
+# CU0 fragmented (engine 0) + CU1 (engine 1)
+assert [(e[3], e[6], e[7] | (e[8] << 8), e[10]) for e in hits] == [(16, 0, 0, 0), (16, 0, 4096, 0), (16, 1, 0, 0)], hits
+eof_hits = [e for e in entries if e[2] == 5 and e[3] == 20]
+assert len(eof_hits) == 1 and eof_hits[0][6] == 1 and eof_hits[0][10] == 1, eof_hits
+assert any(e[2] == 1 and e[3] == 16 for e in entries), "mixed raw_CU member entry missing"
+assert any(e[2] == 1 and e[3] == 19 for e in entries), "comp_unit=0 member missing"
 assert any(e[2] == 3 for e in entries), "zero ranges not emitted"
 PYCU
-ok "L0c: MFT and file attribute extents, LZNT1 and fallback rebuild bit-exactly"
+# Also test full invf-sweep -> !mbrblob (packed kind 4 + kind 5 strategy=1) + pack-absent readback!
+$B/invf-mkfs wp640-cu.img 1 >/dev/null || fail "L0c mkfs"
+$B/invf-cp wp640-cu.img "$WORK/ref/cu.ntfs" cu.ntfs >/dev/null || fail "L0c cp"
+INVFS_CPACK_BLOB=1 $B/invf-sweep wp640-cu.img > "$WORK/cu-sweep.log" 2>&1 || fail "L0c sweep"
+grep -q "ntfs" "$WORK/cu-sweep.log" || fail "L0c sweep did not use ntfs"
+[ "$($B/invf-ls wp640-cu.img | grep -c 'cu\.ntfs!mbr[0-9]')" -eq 0 ] || fail "L0c created per-member inodes instead of !mbrblob"
+[ "$($B/invf-ls wp640-cu.img | grep -c 'cu\.ntfs!mbrblob')" -eq 1 ] || fail "L0c missing !mbrblob"
+INVFS_CODECPACKS=none $B/invf-cat wp640-cu.img cu.ntfs > "$WORK/cu-cat" || fail "L0c cat without pack"
+cmp "$WORK/ref/cu.ntfs" "$WORK/cu-cat" || fail "L0c cat round trip differs"
+$B/invf-fsck wp640-cu.img | grep -q "^OK$" || fail "L0c fsck not OK"
+ok "L0c: dual-engine LZNT1, comp_unit=0, !mbrblob mixed kind 4+5 rebuild bit-exactly"
 
 echo "== [L0] fixture validity through the real pack =="
 $NTFS enumerate "$WORK/ref/small.img" "$WORK/enum0.txt" \

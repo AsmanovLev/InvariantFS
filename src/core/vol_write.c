@@ -1665,6 +1665,13 @@ static int vol_write_commit_impl(invfs_wsession *s)
         free(blob);
     }
 
+    /* Only preserve/re-validate the pba_ref map if it was ALREADY exact
+     * before this commit publishes its inode row (which marks it stale via
+     * vol_inode_delta_put). Clearing an earlier invalidation (e.g. from
+     * vol_reflink) would let the retire drain replay -1s against stale counts
+     * and free blocks still shared with another file. */
+    int pba_was_ready = (!s->drop_old_recipe && vol_pba_is_ready(v));
+
     if (s->have_old) {
         /* in-place update: the row keeps its id, so the dirent (and any
          * hardlink) stays pointed at it. */
@@ -1715,11 +1722,13 @@ static int vol_write_commit_impl(invfs_wsession *s)
             size_t n_old_u = 0, n_new_u = 0;
             if (collect_leaf_unique_pbas(v, s->old_chld[c].addr, &old_u, &n_old_u) != 0) {
                 pba_ref_invalidate(v);
+                pba_was_ready = 0;
                 free(old_u);
                 continue;
             }
             if (!dropped && collect_leaf_unique_pbas(v, s->chld[c].addr, &new_u, &n_new_u) != 0) {
                 pba_ref_invalidate(v);
+                pba_was_ready = 0;
                 free(old_u);
                 free(new_u);
                 continue;
@@ -1808,7 +1817,7 @@ static int vol_write_commit_impl(invfs_wsession *s)
     free(s->sess_pbas); s->sess_pbas = NULL;
     s->n_sess_pbas = s->cap_sess_pbas = 0;
 
-    if (!s->drop_old_recipe)
+    if (pba_was_ready)
         pba_ref_validate(v);
 
     /* Retire the superseded content's "name!..." siblings -- the leg the v2

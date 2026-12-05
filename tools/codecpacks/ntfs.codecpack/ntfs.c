@@ -393,6 +393,9 @@ typedef struct {
     member  *mem;
     size_t   nmem;
     uint8_t *recbuf;         /* recsz scratch */
+    uint8_t *mft_cache;      /* 1 MiB sequential MFT extent cache */
+    uint64_t mft_cache_off;  /* disk offset of cached window */
+    size_t   mft_cache_len;
 } vol;
 
 static void vol_close(vol *v)
@@ -406,6 +409,7 @@ static void vol_close(vol *v)
     }
     free(v->mem);
     free(v->recbuf);
+    free(v->mft_cache);
     memset(v, 0, sizeof *v);
     v->fd = -1;
 }
@@ -416,29 +420,6 @@ static int vol_pread(const vol *v, void *buf, size_t len, uint64_t off)
     if (v->io)
         return v->io->pread(v->io->user, buf, len, off) == (ssize_t)len ? 0 : -1;
     return pread_full(v->fd, buf, len, off);
-}
-
-/* VCN -> disk offset inside the $MFT data stream. */
-static int mft_disk_off(const vol *v, uint64_t content_off, uint64_t *out)
-{
-    uint64_t vcn = content_off / v->cs;
-    uint64_t within = content_off % v->cs;
-    uint64_t pos = 0;
-    size_t i;
-
-    for (i = 0; i < v->mft_nruns; i++) {
-        const run *r = &v->mft_runs[i];
-        if (vcn - pos < r->len) {   /* pos <= vcn (guarded below) */
-            if (r->sparse) return -1;    /* a hole in $MFT: corrupt */
-            if (vcn - pos > UINT64_MAX - r->lcn ||
-                r->lcn + (vcn - pos) > (UINT64_MAX - within) / v->cs)
-                return -1;
-            *out = (r->lcn + (vcn - pos)) * v->cs + within;
-            return *out < v->file_size ? 0 : -1;
-        }
-        pos += r->len;
-    }
-    return -1;
 }
 
 /* Read MFT record rn and apply its fixup (verify USN, restore sector
@@ -452,11 +433,47 @@ static int record_read(vol *v, uint64_t rn)
     size_t nsec, i, done = 0;
 
     while (done < v->recsz) {
-        uint64_t off;
+        uint64_t off, vcn, within, pos = 0, run_bytes;
         size_t take = (size_t)(v->cs - (logical + done) % v->cs);
+        size_t ri;
         if (take > v->recsz - done) take = (size_t)(v->recsz - done);
-        if (mft_disk_off(v, logical + done, &off) != 0 ||
-            vol_pread(v, r + done, take, off) != 0) {
+        vcn = (logical + done) / v->cs;
+        within = (logical + done) % v->cs;
+        run_bytes = 0;
+        off = 0;
+        for (ri = 0; ri < v->mft_nruns; ri++) {
+            const run *mr = &v->mft_runs[ri];
+            if (vcn - pos < mr->len) {
+                if (mr->sparse || vcn - pos > UINT64_MAX - mr->lcn ||
+                    mr->lcn + (vcn - pos) > (UINT64_MAX - within) / v->cs)
+                    return -1;
+                off = (mr->lcn + (vcn - pos)) * v->cs + within;
+                run_bytes = (mr->len - (vcn - pos)) * v->cs - within;
+                break;
+            }
+            pos += mr->len;
+        }
+        if (!run_bytes || off >= v->file_size) {
+            DBG("record %llu: unreadable MFT extent\n", (unsigned long long)rn);
+            return -1;
+        }
+        if (v->mft_cache && off >= v->mft_cache_off &&
+            off - v->mft_cache_off < v->mft_cache_len &&
+            take <= v->mft_cache_len - (size_t)(off - v->mft_cache_off)) {
+            memcpy(r + done, v->mft_cache + (off - v->mft_cache_off), take);
+        } else if (v->mft_cache && run_bytes >= take) {
+            size_t cap = 1u << 20;
+            size_t want = run_bytes < cap ? (size_t)run_bytes : cap;
+            if (want > v->file_size - off) want = (size_t)(v->file_size - off);
+            if (want < take) want = take;
+            if (vol_pread(v, v->mft_cache, want, off) != 0) {
+                DBG("record %llu: unreadable MFT extent\n", (unsigned long long)rn);
+                return -1;
+            }
+            v->mft_cache_off = off;
+            v->mft_cache_len = want;
+            memcpy(r + done, v->mft_cache, take);
+        } else if (vol_pread(v, r + done, take, off) != 0) {
             DBG("record %llu: unreadable MFT extent\n", (unsigned long long)rn);
             return -1;
         }
@@ -683,11 +700,13 @@ static uint8_t *read_attr_list(const vol *v, const attr *a, size_t *size)
 static int data_stream_info(const vol *v, const attr *a, uint64_t *len,
                             int *compressed)
 {
+    uint16_t comp_unit;
     if (!a->nonres || (a->aflags & AF_ENCRYPTED) || rd64(a->base + 16) != 0)
         return -1;
     *len = rd64(a->base + 48);
-    *compressed = !!(a->aflags & AF_COMPRESSED);
-    if (*compressed && (v->cs != 4096 || rd16(a->base + 34) != 4 ||
+    comp_unit = rd16(a->base + 34);
+    *compressed = !!(a->aflags & AF_COMPRESSED) && comp_unit > 0;
+    if (*compressed && (v->cs != 4096 || comp_unit != 4 ||
                         rd64(a->base + 56) != *len))
         return -1;
     return 0;
@@ -731,6 +750,8 @@ static int resolve_data_extents(const vol *v, uint64_t owner, const attr *list,
         instance = rd16(e + 24);
         if (lowest != next_vcn || rn >= v->nrec) goto done;
 
+        view = *v;
+        view.mft_cache = NULL;
         view.recbuf = v->recbuf;
         if (rn != owner) {
             view.recbuf = record;
@@ -754,7 +775,8 @@ static int resolve_data_extents(const vol *v, uint64_t owner, const attr *list,
             goto done;
         if (!lowest) {
             if (data_stream_info(v, &a, real, compressed) != 0) goto done;
-        } else if (!!(a.aflags & AF_COMPRESSED) != *compressed) {
+        } else if (*compressed ? !(a.aflags & AF_COMPRESSED)
+                               : ((a.aflags & AF_COMPRESSED) && rd16(a.base + 34) > 0)) {
             goto done;
         }
         highest = rd64(a.base + 24);
@@ -1088,6 +1110,7 @@ static int vol_parse(vol *v)
         }
     }
     /* every FILE record */
+    v->mft_cache = (uint8_t *)malloc(1u << 20);
     for (rn = 0; rn < v->nrec; rn++) {
         int rrc = record_read(v, rn);
         if (rrc < 0) {
@@ -1143,6 +1166,8 @@ typedef struct {
     uint64_t src_off;    /* MEMBER: content offset in the member */
     uint32_t raw_len;
     uint16_t encoded_off;
+    uint8_t  engine;     /* LZNT1: 0 = Windows STD, 1 = ntfs-3g 0x1e35a7bd */
+    uint8_t  pad64;      /* 1 = zero-pad raw_len to 64 KiB unit before LZNT1 */
     uint8_t  kind;       /* 0 = RECIPE, 1 = MEMBER, 5 = LZNT1 */
 } range;
 
@@ -1154,11 +1179,17 @@ typedef struct {
     int zeros;
 } partition;
 
-static int part_push(partition *p, uint64_t off, uint64_t len,
-                     uint8_t kind, uint32_t idx, uint64_t src_off)
+static int part_push_range(partition *p, const range *r)
 {
     range *nr;
-    if (!len) return 0;
+    if (!r->len) return 0;
+    if (r->kind == 1 && p->n && p->r[p->n - 1].kind == 1 &&
+        p->r[p->n - 1].idx == r->idx &&
+        p->r[p->n - 1].off + p->r[p->n - 1].len == r->off &&
+        p->r[p->n - 1].src_off + p->r[p->n - 1].len == r->src_off) {
+        p->r[p->n - 1].len += r->len;
+        return 0;
+    }
     if (p->n == MAX_MAP_ENTS) return -1;
     if (p->n == p->cap) {
         size_t nc = p->cap ? p->cap * 2 : 64;
@@ -1167,15 +1198,21 @@ static int part_push(partition *p, uint64_t off, uint64_t len,
         p->r = nr;
         p->cap = nc;
     }
-    p->r[p->n].off = off;
-    p->r[p->n].len = len;
-    p->r[p->n].kind = kind;
-    p->r[p->n].idx = idx;
-    p->r[p->n].src_off = src_off;
-    p->r[p->n].raw_len = 0;
-    p->r[p->n].encoded_off = 0;
-    p->n++;
+    p->r[p->n++] = *r;
     return 0;
+}
+
+static int part_push(partition *p, uint64_t off, uint64_t len,
+                     uint8_t kind, uint32_t idx, uint64_t src_off)
+{
+    range r;
+    memset(&r, 0, sizeof r);
+    r.off = off;
+    r.len = len;
+    r.kind = kind;
+    r.idx = idx;
+    r.src_off = src_off;
+    return part_push_range(p, &r);
 }
 
 /* Walk the VCN stream in 64 KiB units. A compressed unit has allocated
@@ -1194,6 +1231,7 @@ static int compressed_member(const vol *v, const member *m, partition *p, int fd
         size_t target = (want + 4095u) & ~(size_t)4095u;
         size_t prefix = 0;
         unsigned kind = 0;
+        uint8_t eng_used = 0, pad_used = 0;
         int sparse = 0;
         while (logical < sizeof raw && ri < m->nruns) {
             const run *r = &m->runs[ri];
@@ -1208,8 +1246,6 @@ static int compressed_member(const vol *v, const member *m, partition *p, int fd
                 if (sparse || count == sizeof ext / sizeof ext[0]) return -1;
                 ext[count].off = (r->lcn + used) * 4096u;
                 ext[count++].len = bytes;
-                if (vol_pread(v, disk + storage, bytes, ext[count-1].off) != 0)
-                    return -1;
                 storage += bytes;
             }
             logical += bytes;
@@ -1222,18 +1258,45 @@ static int compressed_member(const vol *v, const member *m, partition *p, int fd
         } else if (storage >= target) {
             kind = 1;
             prefix = want;
-            memcpy(raw, disk, want);
+            if (fd >= 0) {
+                size_t got = 0;
+                for (i = 0; i < count && got < want; i++) {
+                    size_t take = ext[i].len < want - got ? ext[i].len : want - got;
+                    if (vol_pread(v, raw + got, take, ext[i].off) != 0)
+                        return -1;
+                    got += take;
+                }
+            }
         } else {
+            size_t got = 0;
+            for (i = 0; i < count; i++) {
+                if (vol_pread(v, disk + got, ext[i].len, ext[i].off) != 0)
+                    return -1;
+                got += ext[i].len;
+            }
             if (invfs_lznt1_decode(disk, storage, raw, want) != 0) return -1;
-            if (p) {
-                size_t enc_len = invfs_lznt1_encode(raw, want, encoded, sizeof encoded);
-                if (enc_len && enc_len <= storage && !memcmp(encoded, disk, enc_len)) {
-                    kind = 5;
-                    prefix = enc_len;
+        }
+        if (fd >= 0 && write_full(fd, raw, want) != 0) return -1;
+        if (p && storage && storage < target) {
+            unsigned pad, max_pad = want < sizeof raw ? 1u : 0u;
+            if (max_pad) memset(raw + want, 0, sizeof raw - want);
+            for (pad = 0; pad <= max_pad && kind != 5; pad++) {
+                size_t in_len = pad ? sizeof raw : want;
+                unsigned eng;
+                for (eng = 0; eng <= 1; eng++) {
+                    size_t enc_len = invfs_lznt1_encode_ex(raw, in_len, encoded,
+                                                           sizeof encoded, eng);
+                    if (enc_len && enc_len <= storage &&
+                        !memcmp(encoded, disk, enc_len)) {
+                        kind = 5;
+                        prefix = enc_len;
+                        eng_used = (uint8_t)eng;
+                        pad_used = (uint8_t)pad;
+                        break;
+                    }
                 }
             }
         }
-        if (fd >= 0 && write_full(fd, raw, want) != 0) return -1;
         for (i = 0, logical = 0; p && i < count && logical < prefix; i++) {
             size_t len = ext[i].len < prefix - logical ? ext[i].len : prefix - logical;
             uint64_t src = kind == 5 ? off : off + logical;
@@ -1242,6 +1305,8 @@ static int compressed_member(const vol *v, const member *m, partition *p, int fd
             if (kind == 5) {
                 p->r[p->n-1].raw_len = (uint32_t)want;
                 p->r[p->n-1].encoded_off = (uint16_t)logical;
+                p->r[p->n-1].engine = eng_used;
+                p->r[p->n-1].pad64 = pad_used;
             }
             logical += len;
         }
@@ -1343,12 +1408,24 @@ static int part_build(const vol *v, partition *p)
             coff += bytes;
         }
     }
-    /* complement: sort the member ranges, verify disjoint, fill gaps */
+    /* complement: sort the member ranges, verify disjoint, coalesce adjacent
+     * raw member runs (e.g. consecutive uncompressed 64 KiB CUs), fill gaps */
     if (p->n) {
+        size_t w = 1;
         qsort(p->r, p->n, sizeof *p->r, range_cmp);
-        for (i = 1; i < p->n; i++)
-            if (p->r[i].off < p->r[i - 1].off + p->r[i - 1].len)
+        for (i = 1; i < p->n; i++) {
+            if (p->r[i].off < p->r[w - 1].off + p->r[w - 1].len)
                 goto fail;              /* overlapping members: corrupt */
+            if (p->r[i].kind == 1 && p->r[w - 1].kind == 1 &&
+                p->r[i].idx == p->r[w - 1].idx &&
+                p->r[w - 1].off + p->r[w - 1].len == p->r[i].off &&
+                p->r[w - 1].src_off + p->r[w - 1].len == p->r[i].src_off) {
+                p->r[w - 1].len += p->r[i].len;
+            } else {
+                p->r[w++] = p->r[i];
+            }
+        }
+        p->n = w;
     }
     {
         size_t nmem_ranges = p->n;
@@ -1367,13 +1444,10 @@ static int part_build(const vol *v, partition *p)
                 }
             }
             rpos = mem_ranges[i].off + mem_ranges[i].len;
-            if (part_push(p, mem_ranges[i].off, mem_ranges[i].len,
-                          mem_ranges[i].kind, mem_ranges[i].idx,
-                          mem_ranges[i].src_off) != 0) {
+            if (part_push_range(p, &mem_ranges[i]) != 0) {
                 free(mem_ranges);
                 goto fail;
             }
-            p->r[p->n-1] = mem_ranges[i];
         }
         if (rpos < v->file_size)
             if (part_push(p, rpos, v->file_size - rpos, 0, 0, 0) != 0) {
@@ -1563,8 +1637,10 @@ static void encode_range(uint8_t e[40], const range *r, uint64_t blob_base)
     wr32(e + 17, r->idx);
     wr64(e + 21, r->src_off + (r->kind == 0 ? blob_base : 0));
     wr32(e + 29, r->raw_len);
+    e[33] = r->engine;
     e[34] = (uint8_t)r->encoded_off;
     e[35] = (uint8_t)(r->encoded_off >> 8);
+    e[37] = r->pad64;
 }
 
 /* Write the NTRC header + tables; returns the blob offset. */
@@ -1873,11 +1949,14 @@ static int rebuild_v2(int rfd, const uint8_t hdr[64], const char *dir, const cha
         } else if (kind == 5) {
             uint32_t raw_len = rd32(e + 29);
             unsigned skip = rd16(e + 34);
+            size_t in_len = e[37] ? sizeof raw : raw_len;
             size_t enc_len;
-            if (!raw_len || raw_len > sizeof raw || e[33] || e[36] || e[37] ||
+            if (!raw_len || raw_len > sizeof raw || e[33] > 1 || e[36] ||
+                e[37] > 1 || (e[37] && raw_len >= sizeof raw) ||
                 pread_full(mfd, raw, raw_len, src) != 0)
                 goto done;
-            enc_len = invfs_lznt1_encode(raw, raw_len, encoded, sizeof encoded);
+            if (e[37]) memset(raw + raw_len, 0, sizeof raw - raw_len);
+            enc_len = invfs_lznt1_encode_ex(raw, in_len, encoded, sizeof encoded, e[33]);
             if (skip > enc_len || len > enc_len - skip ||
                 write_full(ofd, encoded + skip, (size_t)len) != 0)
                 goto done;
@@ -2110,7 +2189,7 @@ static int ntfs_iv_body(void *user)
             return cmd_rebuild(a->recipe_path, a->mbr_dir, a->out_path);
         break;
     case 5:
-        if (has_in && a->out_path)
+        if ((has_in || a->recipe_path) && a->out_path)
             return cmd_map(a->in_path, a->out_path, a->recipe_path, a->io);
         break;
     case IVPACK_CMD_EXTRACT_BATCH:
@@ -2123,7 +2202,33 @@ static int ntfs_iv_body(void *user)
 
 int ivpack_container_cmd(const ivpack_container_args *args)
 {
+    int has_in;
     if (!args) return -IVPACK_RC_ERROR;
+    has_in = (args->in_path || (args->io && args->io->pread && args->io->size));
+    switch (args->cmd) {
+    case 1:
+    case 3:
+        if (!has_in || !args->out_path) return -IVPACK_RC_USAGE;
+        break;
+    case 2:
+        if (!has_in || !args->extract_idx || !args->out_path)
+            return -IVPACK_RC_USAGE;
+        break;
+    case 4:
+        if (!args->recipe_path || !args->mbr_dir || !args->out_path)
+            return -IVPACK_RC_USAGE;
+        break;
+    case 5:
+        if ((!has_in && !args->recipe_path) || !args->out_path)
+            return -IVPACK_RC_USAGE;
+        break;
+    case IVPACK_CMD_EXTRACT_BATCH:
+        if (!has_in || !args->mbr_dir || !args->out_path)
+            return -IVPACK_RC_USAGE;
+        break;
+    default:
+        return -IVPACK_RC_USAGE;
+    }
     return ivpack_run_child(ntfs_iv_body, (void *)args, NULL, 0);
 }
 

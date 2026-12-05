@@ -300,7 +300,7 @@ static invfs_sibling_tag g_sib_tags[MAX_SIBLING_TAGS] = {
     { "cover",  5, 1 },
     { "exr",    3, 1 },
 };
-static size_t g_num_sib_tags = 10;
+static size_t g_num_sib_tags = 11;
 
 int invfs_register_sibling_tag(const char *tag, int has_digits)
 {

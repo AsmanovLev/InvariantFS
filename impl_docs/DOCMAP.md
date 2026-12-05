@@ -92,6 +92,7 @@ are gitignored and produced by `make docs`.
 | `docs/benchmarks/import-cost.md` | Where does import time actually go? |
 | `docs/guides/BACKUP.md` | Backing up a big tree onto an InvariantFS volume (chunked ingest) |
 | `docs/guides/CLI-USAGE.md` | InvariantFS CLI Usage Guide |
+| `docs/guides/IMAGE-FSTRIM.md` | Reclaiming deleted guest space inside disk/partition images via `reflink` + `loop` + `fstrim` (`tools/invf-fstrim-image.sh`) |
 | `docs/guides/rootfs-import.md` | Installing a root filesystem into an InvariantFS volume |
 | `docs/video/CONCEPT.md` | InvariantFS overview v2 — concept (approved direction, owner 2026-10-12) |
 | `impl_docs/AUDIT-PROGRAM.md` | Architectural Defect Audit Program (2026-11-19) |
