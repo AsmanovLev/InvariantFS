@@ -723,42 +723,50 @@ static spn_set_rc spn_inode_block_set(invfs_volume *v,
     return SPN_SET_NAMED;
 }
 
-/* The walk: for every live inode of the captured generation, mark the blocks
- * its recipe names and record each segment's identity. */
-static int spn_walk_ino(invfs_volume *v, uint64_t inode_id,
-                        const invfs_inode *in, void *ctx_)
+static int spn_walk_entries(invfs_volume *v, spn_walk_ctx *c,
+                            const uint8_t *blob, size_t blen,
+                            const invfs_ast_hdr *ah,
+                            const invfs_ast_block_entry *ents, size_t n_ents,
+                            unsigned depth)
 {
-    spn_walk_ctx *c = (spn_walk_ctx *)ctx_;
-    uint8_t *blob = NULL;
-    size_t blen = 0, i;
-    invfs_ast_hdr ah;
-    const invfs_ast_block_entry *ents = NULL;
-    size_t n_ents = 0;
-    spn_set_rc set;
+    const uint8_t *chld = NULL;
+    uint32_t n_chld = 0;
+    size_t i;
 
-    c->n_inodes++;
-    c->cur_ino = inode_id;
-    set = spn_inode_block_set(v, in, &blob, &blen, &ah, &ents, &n_ents,
-                              NULL, 0);
-    CD("WALK inode=%llu set=%d nsegs=%zu pba0=%llu", (unsigned long long)inode_id,
-       (int)set, n_ents, n_ents ? (unsigned long long)ents[0].pba : 0ULL);
-    if (set == SPN_SET_UNKNOWN) {
-        /* THE RULE, capture side. This walk still completes and the pin is
-         * still armed with whatever it did determine -- a hold is best-effort
-         * and refusing the whole save point over one damaged file would cost
-         * every other file its window. What it may NOT do is RELEASE: the mark
-         * set is now known to be missing this inode's blocks, so it is not a
-         * sound basis for "no live recipe names this any more", and
-         * spn_reclaim is told so below. */
+    if (vol_ast_recipe_children(blob, blen, ah, &chld, &n_chld) != 0) {
         c->indeterminate++;
         return 0;
     }
-    if (set != SPN_SET_NAMED)
-        return 0;
-    c->recipes++;
     for (i = 0; i < n_ents; i++) {
         uint64_t pba = ents[i].pba, plen = 0, b;
         int rc;
+        if (ents[i].algo == INVFS_ALGO_CHILD) {
+            uint8_t *cblob = NULL;
+            size_t cblen = 0, cn = 0;
+            invfs_ast_hdr cah;
+            const invfs_ast_block_entry *cents = NULL;
+            if (depth + 1 > INVFS_AST_CHILD_DEPTH_MAX ||
+                !chld || ents[i].block_id >= n_chld ||
+                vol_recipe_load(v,
+                    chld + (size_t)ents[i].block_id * sizeof(invfs_ast_child_ref),
+                    &cblob, &cblen) != 0 || !cblob ||
+                vol_ast_recipe_parse(cblob, cblen, &cah, &cents, &cn) != 0 ||
+                !cents) {
+                vol_ast_recipe_parsed_free(&cah, cents);
+                free(cblob);
+                c->indeterminate++;
+                continue;
+            }
+            if (spn_walk_entries(v, c, cblob, cblen, &cah, cents, cn,
+                                 depth + 1) != 0) {
+                vol_ast_recipe_parsed_free(&cah, cents);
+                free(cblob);
+                return -1;
+            }
+            vol_ast_recipe_parsed_free(&cah, cents);
+            free(cblob);
+            continue;
+        }
         if (!pba)
             continue;
         /* a WINDOW_SRC entry's pba field is the SOURCE INODE ID, not a
@@ -804,10 +812,8 @@ static int spn_walk_ino(invfs_volume *v, uint64_t inode_id,
                 c->marked++;
             }
             c->broken++;
-            if (spn_dig_push(c, pba, 0, 0) != 0) {
-                vol_ast_recipe_parsed_free(&ah, ents);
+            if (spn_dig_push(c, pba, 0, 0) != 0)
                 return -1;
-            }
             continue;
         }
         {   /* the identity the restore re-checks: [4B csize][4B crc] */
@@ -818,10 +824,8 @@ static int spn_walk_ino(invfs_volume *v, uint64_t inode_id,
                 memcpy(&csize, hdr, 4);
                 memcpy(&crc, hdr + 4, 4);
             }
-            if (spn_dig_push(c, pba, csize, crc) != 0) {
-                vol_ast_recipe_parsed_free(&ah, ents);
+            if (spn_dig_push(c, pba, csize, crc) != 0)
                 return -1;
-            }
         }
         for (b = pba; b < pba + plen; b++)
             if (!bit_get(c->map, b)) {
@@ -829,9 +833,40 @@ static int spn_walk_ino(invfs_volume *v, uint64_t inode_id,
                 c->marked++;
             }
     }
+    return 0;
+}
+
+/* The walk: for every live inode of the captured generation, mark the blocks
+ * its recipe names and record each segment's identity. */
+static int spn_walk_ino(invfs_volume *v, uint64_t inode_id,
+                        const invfs_inode *in, void *ctx_)
+{
+    spn_walk_ctx *c = (spn_walk_ctx *)ctx_;
+    uint8_t *blob = NULL;
+    size_t blen = 0;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    size_t n_ents = 0;
+    spn_set_rc set;
+    int rc;
+
+    c->n_inodes++;
+    c->cur_ino = inode_id;
+    set = spn_inode_block_set(v, in, &blob, &blen, &ah, &ents, &n_ents,
+                              NULL, 0);
+    CD("WALK inode=%llu set=%d nsegs=%zu pba0=%llu", (unsigned long long)inode_id,
+       (int)set, n_ents, n_ents ? (unsigned long long)ents[0].pba : 0ULL);
+    if (set == SPN_SET_UNKNOWN) {
+        c->indeterminate++;
+        return 0;
+    }
+    if (set != SPN_SET_NAMED)
+        return 0;
+    c->recipes++;
+    rc = spn_walk_entries(v, c, blob, blen, &ah, ents, n_ents, 0);
     vol_ast_recipe_parsed_free(&ah, ents);
     free(blob);
-    return 0;
+    return rc;
 }
 
 /* ---- the reclaim pass ------------------------------------------------ */
@@ -1551,51 +1586,65 @@ typedef struct {
  * the caller prepends, so keep it well under c->err */
 #define SPT0_SEG_ERR 128
 
-static int spt0_data_ino(invfs_volume *v, uint64_t inode_id,
-                         const invfs_inode *in, void *ctx_)
+static int spt0_data_entries(invfs_volume *v, spt0_data_ctx *c, uint64_t inode_id,
+                             const uint8_t *blob, size_t blen,
+                             const invfs_ast_hdr *ah,
+                             const invfs_ast_block_entry *ents, size_t n_ents,
+                             unsigned depth, int *unverified_out)
 {
-    spt0_data_ctx *c = (spt0_data_ctx *)ctx_;
-    uint8_t *blob = NULL;
-    size_t blen = 0, i;
-    invfs_ast_hdr ah;
-    const invfs_ast_block_entry *ents = NULL;
-    size_t n_ents = 0;
-    char why[96];
-    spn_set_rc set;
+    const uint8_t *chld = NULL;
+    uint32_t n_chld = 0;
+    size_t i;
 
-    /* THE RULE, restore side. The same function the capture walk above asks,
-     * asked the same question, so the two ends cannot drift: an inode whose
-     * block set is INDETERMINATE makes the save point's answer incomplete, and
-     * an incomplete answer is not an intact generation -- it is a refusal. */
-    set = spn_inode_block_set(v, in, &blob, &blen, &ah, &ents, &n_ents,
-                              why, sizeof why);
-    if (set == SPN_SET_UNKNOWN) {
-        snprintf(c->err, sizeof c->err, "inode %llu: %s",
-                 (unsigned long long)inode_id, why);
+    if (vol_ast_recipe_children(blob, blen, ah, &chld, &n_chld) != 0) {
+        snprintf(c->err, sizeof c->err,
+                 "inode %llu: corrupt CHLD tail in recipe",
+                 (unsigned long long)inode_id);
         return -1;
     }
-    if (set != SPN_SET_NAMED)
-        return 0;
-    c->inodes++;
     for (i = 0; i < n_ents; i++) {
         uint64_t pba = ents[i].pba;
         const spn_dig *want;
         char e[SPT0_SEG_ERR];
+        if (ents[i].algo == INVFS_ALGO_CHILD) {
+            uint8_t *cblob = NULL;
+            size_t cblen = 0, cn = 0;
+            invfs_ast_hdr cah;
+            const invfs_ast_block_entry *cents = NULL;
+            int crc;
+            if (depth + 1 > INVFS_AST_CHILD_DEPTH_MAX ||
+                !chld || ents[i].block_id >= n_chld ||
+                vol_recipe_load(v,
+                    chld + (size_t)ents[i].block_id * sizeof(invfs_ast_child_ref),
+                    &cblob, &cblen) != 0 || !cblob ||
+                vol_ast_recipe_parse(cblob, cblen, &cah, &cents, &cn) != 0 ||
+                !cents) {
+                vol_ast_recipe_parsed_free(&cah, cents);
+                free(cblob);
+                snprintf(c->err, sizeof c->err,
+                         "inode %llu child %zu: child recipe missing/corrupt",
+                         (unsigned long long)inode_id, i);
+                return -1;
+            }
+            crc = spt0_data_entries(v, c, inode_id, cblob, cblen, &cah, cents,
+                                    cn, depth + 1, unverified_out);
+            vol_ast_recipe_parsed_free(&cah, cents);
+            free(cblob);
+            if (crc != 0 || *unverified_out)
+                return crc;
+            continue;
+        }
         if (ents[i].algo == INVFS_ALGO_WINDOW_SRC)
             continue;                    /* names the source inode, not a block */
         if (!pba)
             continue;
         if (!c->have_dig) {
-            /* No identity table (a save point captured before WP96). The
-             * header and allocation checks are all that is possible then; say
-             * so rather than pretending the segment was proven. */
             snprintf(c->err, sizeof c->err,
                      "inode %llu segment %zu: this save point predates the "
                      "WP96 pin, so its segments can only be checked against "
                      "their own headers",
                      (unsigned long long)inode_id, i);
-            vol_ast_recipe_parsed_free(&ah, ents);
-            free(blob);
+            *unverified_out = 1;
             return 0;                     /* not a damage verdict: report once */
         }
         want = spn_dig_find(c->dig, c->ndig, pba);
@@ -1606,22 +1655,46 @@ static int spt0_data_ino(invfs_volume *v, uint64_t inode_id,
                      "not the one that was captured",
                      (unsigned long long)inode_id, i,
                      (unsigned long long)pba);
-            vol_ast_recipe_parsed_free(&ah, ents);
-            free(blob);
             return -1;
         }
         if (spt0_seg_verify(v, pba, want, e, sizeof e) != 0) {
             snprintf(c->err, sizeof c->err, "inode %llu segment %zu: %s",
                      (unsigned long long)inode_id, i, e);
-            vol_ast_recipe_parsed_free(&ah, ents);
-            free(blob);
             return -1;
         }
         c->segments++;
     }
+    return 0;
+}
+
+static int spt0_data_ino(invfs_volume *v, uint64_t inode_id,
+                         const invfs_inode *in, void *ctx_)
+{
+    spt0_data_ctx *c = (spt0_data_ctx *)ctx_;
+    uint8_t *blob = NULL;
+    size_t blen = 0;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    size_t n_ents = 0;
+    char why[96];
+    spn_set_rc set;
+    int rc, unverified = 0;
+
+    set = spn_inode_block_set(v, in, &blob, &blen, &ah, &ents, &n_ents,
+                              why, sizeof why);
+    if (set == SPN_SET_UNKNOWN) {
+        snprintf(c->err, sizeof c->err, "inode %llu: %s",
+                 (unsigned long long)inode_id, why);
+        return -1;
+    }
+    if (set != SPN_SET_NAMED)
+        return 0;
+    c->inodes++;
+    rc = spt0_data_entries(v, c, inode_id, blob, blen, &ah, ents, n_ents, 0,
+                           &unverified);
     vol_ast_recipe_parsed_free(&ah, ents);
     free(blob);
-    return 0;
+    return rc;
 }
 
 /* The pinned generation's log prefix must still be physically there: a fold

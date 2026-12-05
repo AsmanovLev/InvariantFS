@@ -6346,9 +6346,47 @@ static int recipe_audit_cb(invfs_volume *v, uint64_t inode_id, const char *name,
                  * so neither is probed here (vol_cut_span_ok reports -1
                  * for both -- skipped, never a verdict). The first torn
                  * span verdicts the file; the cut walk names the rest. */
+                const uint8_t *chld = NULL;
+                uint32_t n_chld = 0;
                 size_t si;
                 kind = 0;
-                for (si = 0; si < n_ents; si++) {
+                if (vol_ast_recipe_children(blob, blen, &ah, &chld, &n_chld) != 0)
+                    kind = INVFS_RECIPE_BAD_INCOHERENT;
+                for (si = 0; si < n_ents && kind == 0; si++) {
+                    if (ents[si].algo == INVFS_ALGO_CHILD) {
+                        uint8_t *cblob = NULL;
+                        size_t cblen = 0, cn = 0, ci;
+                        invfs_ast_hdr cah;
+                        const invfs_ast_block_entry *cents = NULL;
+                        const uint8_t *cc = NULL;
+                        uint32_t ncc = 0;
+                        if (!chld || ents[si].block_id >= n_chld ||
+                            vol_recipe_load(v,
+                                chld + (size_t)ents[si].block_id * sizeof(invfs_ast_child_ref),
+                                &cblob, &cblen) != 0 || !cblob) {
+                            free(cblob);
+                            kind = INVFS_RECIPE_BAD_MISSING;
+                            break;
+                        }
+                        if (vol_ast_recipe_parse(cblob, cblen, &cah, &cents, &cn) != 0 ||
+                            !cents ||
+                            vol_ast_recipe_children(cblob, cblen, &cah, &cc, &ncc) != 0 ||
+                            ncc != 0) {
+                            vol_ast_recipe_parsed_free(&cah, cents);
+                            free(cblob);
+                            kind = INVFS_RECIPE_BAD_CORRUPT;
+                            break;
+                        }
+                        for (ci = 0; ci < cn; ci++) {
+                            if (vol_cut_span_ok(v, &cents[ci]) == 0) {
+                                kind = INVFS_RECIPE_BAD_SEGMENT;
+                                break;
+                            }
+                        }
+                        vol_ast_recipe_parsed_free(&cah, cents);
+                        free(cblob);
+                        continue;
+                    }
                     int ok = vol_cut_span_ok(v, &ents[si]);
                     if (ok == 0) {
                         kind = INVFS_RECIPE_BAD_SEGMENT;
@@ -6356,6 +6394,7 @@ static int recipe_audit_cb(invfs_volume *v, uint64_t inode_id, const char *name,
                     }
                 }
                 if (kind == 0) {
+                    vol_ast_recipe_parsed_free(&ah, ents);
                     free(blob);
                     return 0;
                 }

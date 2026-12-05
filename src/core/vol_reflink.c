@@ -30,12 +30,25 @@
 
 static const uint8_t g_zero_addr[INVFS_RECIPE_ADDR_LEN] = {0};
 
+static uint32_t reflink_child_segs(void)
+{
+    const char *e = getenv("INVFS_CHILD_SEGS");
+    if (e && *e) {
+        unsigned long v = strtoul(e, NULL, 10);
+        if (v >= 1 && v <= INVFS_CHILD_SEGS_MAX)
+            return (uint32_t)v;
+    }
+    return INVFS_CHILD_SEGS_DEFAULT;
+}
+
 static int is_sliceable_entry(const invfs_ast_block_entry *e)
 {
     if (!e)
         return 0;
     if (e->algo == INVFS_ALGO_CHILD || e->algo == INVFS_ALGO_WINDOW_SRC)
         return 0;
+    if (e->algo == INVFS_ALGO_HOLE)
+        return e->pba == 0;
     if (e->zone == INVFS_ZONE_TEXT)
         return 1;
     return e->algo == INVFS_ALGO_NONE ||
@@ -44,8 +57,8 @@ static int is_sliceable_entry(const invfs_ast_block_entry *e)
 }
 
 /* Recursively determine whether `addr` is safe to share O(1) across distinct
- * inode names/ids (`*cloneable_out`) and whether its top level is flat and
- * purely per-segment/TEXT sliceable (`*sliceable_out`). */
+ * inode names/ids (`*cloneable_out`) and whether its leaf entries are purely
+ * per-segment/hole/TEXT sliceable (`*sliceable_out`). */
 static int inspect_recipe_addr(invfs_volume *v,
                                const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
                                unsigned depth, int *cloneable_out,
@@ -80,24 +93,26 @@ static int inspect_recipe_addr(invfs_volume *v,
     }
 
     if (ah.num_children != 0 || n_chld != 0) {
-        /* CHLD trees cannot be concatenated flat without expansion, and
-         * ast_owns_siblings() returns 1 on num_children != 0 only as a
-         * flat-recipe guard. Check children recursively so >4 GiB files
-         * made of segment trees still qualify for O(1) whole-file clone. */
-        sliceable = 0;
+        if (ah.num_children != 0)
+            sliceable = 0;
         for (i = 0; i < n_ents; i++) {
             if (ents[i].algo == INVFS_ALGO_CHILD) {
                 int cc = 0, cs = 0;
                 if (!chld || ents[i].block_id >= n_chld ||
                     inspect_recipe_addr(v,
                         chld + (size_t)ents[i].block_id * sizeof(invfs_ast_child_ref),
-                        depth + 1, &cc, &cs) != 0 || !cc) {
+                        depth + 1, &cc, &cs) != 0) {
                     cloneable = 0;
+                    sliceable = 0;
                     break;
                 }
-            } else if (ents[i].algo == INVFS_ALGO_WINDOW_SRC) {
-                cloneable = 0;
-                break;
+                if (!cc) cloneable = 0;
+                if (!cs) sliceable = 0;
+            } else {
+                if (ents[i].algo == INVFS_ALGO_WINDOW_SRC)
+                    cloneable = 0;
+                if (!is_sliceable_entry(&ents[i]))
+                    sliceable = 0;
             }
         }
     } else {
@@ -115,6 +130,49 @@ static int inspect_recipe_addr(invfs_volume *v,
     free(blob);
     if (cloneable_out) *cloneable_out = cloneable;
     if (sliceable_out) *sliceable_out = sliceable;
+    return 0;
+}
+
+/* O(1) top-level check for append targets: verifies `addr` has no container
+ * children and only segment or CHLD entries without reloading closed leaves. */
+static int inspect_append_target_top(invfs_volume *v,
+                                     const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                     int *can_append_out)
+{
+    uint8_t *blob = NULL;
+    size_t blen = 0, n_ents = 0, i;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    const uint8_t *chld = NULL;
+    uint32_t n_chld = 0;
+    int ok = 1;
+
+    *can_append_out = 0;
+    if (memcmp(addr, g_zero_addr, sizeof g_zero_addr) == 0) {
+        *can_append_out = 1;
+        return 0;
+    }
+    if (vol_recipe_load(v, addr, &blob, &blen) != 0 || !blob)
+        return -1;
+    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &n_ents) != 0 || !ents ||
+        vol_ast_recipe_children(blob, blen, &ah, &chld, &n_chld) != 0) {
+        vol_ast_recipe_parsed_free(&ah, ents);
+        free(blob);
+        return -1;
+    }
+    if (ah.num_children != 0)
+        ok = 0;
+    for (i = 0; i < n_ents && ok; i++) {
+        if (ents[i].algo == INVFS_ALGO_CHILD) {
+            if (!chld || ents[i].block_id >= n_chld)
+                ok = 0;
+        } else if (!is_sliceable_entry(&ents[i])) {
+            ok = 0;
+        }
+    }
+    vol_ast_recipe_parsed_free(&ah, ents);
+    free(blob);
+    *can_append_out = ok;
     return 0;
 }
 
@@ -187,44 +245,6 @@ static int collect_recipe_pbas(invfs_volume *v,
     vol_ast_recipe_parsed_free(&ah, ents);
     free(blob);
     return rc;
-}
-
-static int load_flat_ents(invfs_volume *v,
-                          const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
-                          invfs_ast_block_entry **ents_out, size_t *n_out)
-{
-    uint8_t *blob = NULL;
-    size_t blen = 0, n_ents = 0;
-    invfs_ast_hdr ah;
-    const invfs_ast_block_entry *ents = NULL;
-    invfs_ast_block_entry *copy = NULL;
-
-    *ents_out = NULL;
-    *n_out = 0;
-    if (memcmp(addr, g_zero_addr, sizeof g_zero_addr) == 0)
-        return 0;
-    if (vol_recipe_load(v, addr, &blob, &blen) != 0 || !blob)
-        return -1;
-    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &n_ents) != 0 || !ents ||
-        ah.num_children != 0) {
-        vol_ast_recipe_parsed_free(&ah, ents);
-        free(blob);
-        return -1;
-    }
-    if (n_ents > 0) {
-        copy = (invfs_ast_block_entry *)malloc(n_ents * sizeof(*copy));
-        if (!copy) {
-            vol_ast_recipe_parsed_free(&ah, ents);
-            free(blob);
-            return -1;
-        }
-        memcpy(copy, ents, n_ents * sizeof(*copy));
-    }
-    vol_ast_recipe_parsed_free(&ah, ents);
-    free(blob);
-    *ents_out = copy;
-    *n_out = n_ents;
-    return 0;
 }
 
 static int write_raw_segment(invfs_volume *v, const uint8_t *plain, size_t len,
@@ -422,7 +442,7 @@ ssize_t vol_clone_range(invfs_volume *v, const char *src, uint64_t off_in,
     int frc, dst_exists = 0;
     uint64_t avail, copy_len;
     int src_cloneable = 0, src_sliceable = 0;
-    int dst_sliceable = 0;
+    int dst_appendable = 0;
     uint8_t old_addr[INVFS_RECIPE_ADDR_LEN] = {0};
     uint64_t *old_pbas = NULL;
     size_t n_old = 0, cap_old = 0;
@@ -472,15 +492,6 @@ ssize_t vol_clone_range(invfs_volume *v, const char *src, uint64_t off_in,
                             &src_sliceable) != 0)
         return -EIO;
 
-    /* Snapshot dst's existing PBAs before mutating dst (safe even if src == dst). */
-    if (dst_exists && dst_in.size > 0) {
-        if (collect_recipe_pbas(v, old_addr, 0, &old_pbas, &n_old, &cap_old,
-                                &old_owns_sib) != 0) {
-            free(old_pbas);
-            return -EIO;
-        }
-    }
-
     /* Fast Path A: O(1) whole-file recipe sharing (cp --reflink / concat first leg). */
     if (off_in == 0 && copy_len == src_in.size && off_out == 0 &&
         (!dst_exists || dst_in.size <= copy_len) && src_cloneable) {
@@ -488,9 +499,13 @@ ssize_t vol_clone_range(invfs_volume *v, const char *src, uint64_t off_in,
         size_t n_keep = 0, cap_keep = 0;
         int rc;
 
-        if (dst_exists && src_id == dst_id) {
-            free(old_pbas);
+        if (dst_exists && src_id == dst_id)
             return (ssize_t)copy_len;
+        if (dst_exists && dst_in.size > 0 &&
+            collect_recipe_pbas(v, old_addr, 0, &old_pbas, &n_old, &cap_old,
+                                &old_owns_sib) != 0) {
+            free(old_pbas);
+            return -EIO;
         }
         if (dst_exists && n_old > 0 &&
             collect_recipe_pbas(v, src_in.recipe_addr, 0, &keep_pbas, &n_keep,
@@ -508,104 +523,307 @@ ssize_t vol_clone_range(invfs_volume *v, const char *src, uint64_t off_in,
     }
 
     /* Fast Path B: zero-copy append / concat (`off_in == 0`, `off_out == dst.size`).
-     * Supports mixing RAW (NONE/LZ4/ZSTD) and SHADOW (BINARY/TEXT) segments in
-     * arbitrary order without recompressing sliceable operands. */
+     * Supports flat recipes and depth-1 CHLD trees across RAW/SHADOW/HOLE
+     * segments; keeps closed CHLD leaves untouched so appends stay O(src). */
     if (off_in == 0 && copy_len == src_in.size && dst_exists &&
-        dst_in.size > 0 && off_out == dst_in.size) {
-        int dst_cloneable = 0;
-        if (inspect_recipe_addr(v, dst_in.recipe_addr, 0, &dst_cloneable,
-                                &dst_sliceable) == 0 && dst_sliceable) {
-            invfs_ast_block_entry *dst_ents = NULL, *src_ents = NULL;
-            size_t dst_n = 0, src_n = 0;
-            int src_alloc_fresh = 0;
+        dst_in.size > 0 && off_out == dst_in.size &&
+        inspect_append_target_top(v, dst_in.recipe_addr, &dst_appendable) == 0 &&
+        dst_appendable) {
+        typedef struct {
+            invfs_ast_block_entry *top_ents;
+            size_t n_top, cap_top;
+            invfs_ast_child_ref *chld;
+            size_t n_chld, cap_chld;
+            invfs_ast_block_entry *leaf_ents;
+            size_t leaf_n, leaf_cap;
+            uint32_t leaf_max;
+        } concat_tree_t;
 
-            if (load_flat_ents(v, dst_in.recipe_addr, &dst_ents, &dst_n) != 0) {
-                free(old_pbas);
+        concat_tree_t tr;
+        memset(&tr, 0, sizeof tr);
+        tr.leaf_max = reflink_child_segs();
+
+        uint8_t *dblob = NULL;
+        size_t dblen = 0, d_ents_n = 0;
+        invfs_ast_hdr dah;
+        const invfs_ast_block_entry *d_ents = NULL;
+        const uint8_t *d_chld = NULL;
+        uint32_t d_n_chld = 0;
+        int src_alloc_fresh = 0;
+        invfs_ast_block_entry *mat_ents = NULL;
+        size_t mat_n = 0;
+        uint8_t *sblob = NULL;
+        size_t sblen = 0, s_ents_n = 0;
+        invfs_ast_hdr sah;
+        const invfs_ast_block_entry *s_ents = NULL;
+        const uint8_t *s_chld = NULL;
+        uint32_t s_n_chld = 0;
+        int ok = 1, tree_mode = 0;
+        int err_rc = -EIO;
+
+        if (vol_recipe_load(v, dst_in.recipe_addr, &dblob, &dblen) != 0 || !dblob ||
+            vol_ast_recipe_parse(dblob, dblen, &dah, &d_ents, &d_ents_n) != 0 ||
+            !d_ents ||
+            vol_ast_recipe_children(dblob, dblen, &dah, &d_chld, &d_n_chld) != 0) {
+            vol_ast_recipe_parsed_free(&dah, d_ents);
+            free(dblob);
+            return -EIO;
+        }
+
+        if (src_sliceable) {
+            if (vol_recipe_load(v, src_in.recipe_addr, &sblob, &sblen) != 0 || !sblob ||
+                vol_ast_recipe_parse(sblob, sblen, &sah, &s_ents, &s_ents_n) != 0 ||
+                !s_ents ||
+                vol_ast_recipe_children(sblob, sblen, &sah, &s_chld, &s_n_chld) != 0) {
+                vol_ast_recipe_parsed_free(&sah, s_ents);
+                free(sblob);
+                vol_ast_recipe_parsed_free(&dah, d_ents);
+                free(dblob);
                 return -EIO;
             }
-            if (src_sliceable) {
-                if (load_flat_ents(v, src_in.recipe_addr, &src_ents, &src_n) != 0) {
-                    free(dst_ents);
-                    free(old_pbas);
-                    return -EIO;
-                }
-            } else {
-                int mrc = materialize_range_to_ents(v, src_id, 0, dst_in.size,
-                                                    copy_len, (uint32_t)dst_n,
-                                                    &src_ents, &src_n);
-                if (mrc != 0) {
-                    free(dst_ents);
-                    free(old_pbas);
-                    return mrc;
-                }
-                src_alloc_fresh = 1;
+        } else {
+            int mrc = materialize_range_to_ents(v, src_id, 0, 0, copy_len, 0,
+                                                &mat_ents, &mat_n);
+            if (mrc != 0) {
+                vol_ast_recipe_parsed_free(&dah, d_ents);
+                free(dblob);
+                return mrc;
             }
+            src_alloc_fresh = 1;
+        }
 
-            if (dst_n + src_n <= MAX_SEGMENTS_V2) {
-                size_t total_n = dst_n + src_n;
-                invfs_ast_block_entry *comb =
-                    (invfs_ast_block_entry *)malloc(total_n * sizeof(*comb));
-                if (!comb) {
-                    if (src_alloc_fresh) free_allocated_segs(v, src_ents, src_n);
-                    free(src_ents);
-                    free(dst_ents);
-                    free(old_pbas);
-                    return -ENOMEM;
-                }
-                if (dst_n > 0)
-                    memcpy(comb, dst_ents, dst_n * sizeof(*comb));
-                for (size_t i = 0; i < src_n; i++) {
-                    comb[dst_n + i] = src_ents[i];
-                    if (!src_alloc_fresh)
-                        comb[dst_n + i].file_offset += dst_in.size;
-                }
-                for (size_t i = 0; i < total_n; i++)
-                    comb[i].block_id = (uint32_t)i;
-
-                uint8_t *new_blob = NULL;
-                size_t new_blen = 0;
-                uint8_t new_addr[INVFS_RECIPE_ADDR_LEN];
-                if (vol_ast_recipe_serialize(dst_in.size + copy_len, comb,
-                                             (uint32_t)total_n, &new_blob,
-                                             &new_blen) == 0 &&
-                    vol_recipe_store(v, new_blob, new_blen, new_addr) == 0) {
-                    uint64_t *keep = (uint64_t *)malloc(total_n * sizeof(*keep));
-                    size_t n_keep = 0;
-                    if (keep) {
-                        for (size_t i = 0; i < total_n; i++) {
-                            if (comb[i].zone != INVFS_ZONE_TEXT && comb[i].pba)
-                                keep[n_keep++] = comb[i].pba;
+        /* Seed accumulator from dst: keep closed CHLD leaves as-is; open only
+         * the last leaf if it still has room below leaf_max. */
+        if (d_n_chld > 0) {
+            tree_mode = 1;
+            tr.cap_top = d_ents_n + 16;
+            tr.top_ents = (invfs_ast_block_entry *)malloc(tr.cap_top * sizeof(*tr.top_ents));
+            tr.cap_chld = (size_t)d_n_chld + 16;
+            tr.chld = (invfs_ast_child_ref *)malloc(tr.cap_chld * sizeof(*tr.chld));
+            if (!tr.top_ents || !tr.chld) {
+                ok = 0;
+                err_rc = -ENOMEM;
+            } else {
+                memcpy(tr.top_ents, d_ents, d_ents_n * sizeof(*tr.top_ents));
+                memcpy(tr.chld, d_chld, (size_t)d_n_chld * sizeof(*tr.chld));
+                tr.n_top = d_ents_n;
+                tr.n_chld = d_n_chld;
+                /* If the last top entry is an under-full CHLD leaf, pull its
+                 * entries into the working leaf so tail chunks merge cleanly. */
+                if (tr.n_top > 0 && tr.top_ents[tr.n_top - 1].algo == INVFS_ALGO_CHILD) {
+                    uint32_t lid = tr.top_ents[tr.n_top - 1].block_id;
+                    uint8_t *lblob = NULL;
+                    size_t lblen = 0, ln = 0;
+                    invfs_ast_hdr lah;
+                    const invfs_ast_block_entry *lents = NULL;
+                    if (lid == tr.n_chld - 1 &&
+                        vol_recipe_load(v, tr.chld[lid].addr, &lblob, &lblen) == 0 &&
+                        lblob &&
+                        vol_ast_recipe_parse(lblob, lblen, &lah, &lents, &ln) == 0 &&
+                        lents && ln < tr.leaf_max) {
+                        tr.leaf_cap = tr.leaf_max;
+                        tr.leaf_ents = (invfs_ast_block_entry *)malloc(
+                            tr.leaf_cap * sizeof(*tr.leaf_ents));
+                        if (!tr.leaf_ents) {
+                            ok = 0;
+                            err_rc = -ENOMEM;
+                        } else {
+                            memcpy(tr.leaf_ents, lents, ln * sizeof(*tr.leaf_ents));
+                            tr.leaf_n = ln;
+                            tr.n_top--;
+                            tr.n_chld--;
                         }
                     }
-                    int prc = publish_recipe(v, dst, 1, dst_id, &dst_in,
-                                             dst_in.size + copy_len, new_addr,
-                                             keep, n_keep, old_pbas, n_old,
-                                             old_addr, old_owns_sib);
-                    free(keep);
-                    free(new_blob);
-                    free(comb);
-                    if (prc != 0 && src_alloc_fresh)
-                        free_allocated_segs(v, src_ents, src_n);
-                    free(src_ents);
-                    free(dst_ents);
-                    free(old_pbas);
-                    if (prc == 0)
-                        return (ssize_t)copy_len;
-                    return prc;
+                    vol_ast_recipe_parsed_free(&lah, lents);
+                    free(lblob);
                 }
-                free(new_blob);
-                free(comb);
             }
-            if (src_alloc_fresh)
-                free_allocated_segs(v, src_ents, src_n);
-            free(src_ents);
-            free(dst_ents);
+        } else {
+            size_t est_src = src_alloc_fresh ? mat_n : (s_n_chld == 0 ? s_ents_n : tr.leaf_max + 1);
+            tree_mode = (s_n_chld > 0) || (d_ents_n + est_src > tr.leaf_max);
+            tr.leaf_cap = tree_mode ? tr.leaf_max : (d_ents_n + est_src);
+            if (tr.leaf_cap < d_ents_n) tr.leaf_cap = d_ents_n;
+            tr.leaf_ents = (invfs_ast_block_entry *)malloc(
+                (tr.leaf_cap ? tr.leaf_cap : 1) * sizeof(*tr.leaf_ents));
+            if (!tr.leaf_ents) {
+                ok = 0;
+                err_rc = -ENOMEM;
+            } else {
+                if (d_ents_n > 0)
+                    memcpy(tr.leaf_ents, d_ents, d_ents_n * sizeof(*tr.leaf_ents));
+                tr.leaf_n = d_ents_n;
+            }
         }
+
+        /* Helper macro-free inline block for flushing tr.leaf_ents as one CHLD leaf. */
+        #define CONCAT_FLUSH_LEAF() do {                                        \
+            if (tr.leaf_n > 0) {                                                \
+                uint64_t lstart = tr.leaf_ents[0].file_offset;                  \
+                uint64_t lend = tr.leaf_ents[tr.leaf_n - 1].file_offset +       \
+                                tr.leaf_ents[tr.leaf_n - 1].length;             \
+                uint8_t *lb = NULL;                                             \
+                size_t lbl = 0;                                                 \
+                uint8_t la[INVFS_RECIPE_ADDR_LEN];                              \
+                for (size_t li = 0; li < tr.leaf_n; li++)                       \
+                    tr.leaf_ents[li].block_id = (uint32_t)li;                   \
+                if (vol_ast_recipe_serialize(lend, tr.leaf_ents,                \
+                                             (uint32_t)tr.leaf_n, &lb, &lbl) != 0 || \
+                    vol_recipe_store(v, lb, lbl, la) != 0) {                    \
+                    free(lb);                                                   \
+                    ok = 0;                                                     \
+                    break;                                                      \
+                }                                                               \
+                free(lb);                                                       \
+                if (tr.n_top >= tr.cap_top) {                                   \
+                    size_t nc = tr.cap_top ? tr.cap_top * 2 : 16;               \
+                    invfs_ast_block_entry *nt = (invfs_ast_block_entry *)realloc(\
+                        tr.top_ents, nc * sizeof(*nt));                         \
+                    if (!nt) { ok = 0; err_rc = -ENOMEM; break; }               \
+                    tr.top_ents = nt; tr.cap_top = nc;                          \
+                }                                                               \
+                if (tr.n_chld >= tr.cap_chld) {                                 \
+                    size_t nc = tr.cap_chld ? tr.cap_chld * 2 : 16;             \
+                    invfs_ast_child_ref *nch = (invfs_ast_child_ref *)realloc(  \
+                        tr.chld, nc * sizeof(*nch));                            \
+                    if (!nch) { ok = 0; err_rc = -ENOMEM; break; }              \
+                    tr.chld = nch; tr.cap_chld = nc;                            \
+                }                                                               \
+                invfs_ast_block_entry *te = &tr.top_ents[tr.n_top];             \
+                memset(te, 0, sizeof(*te));                                     \
+                te->file_offset = lstart;                                       \
+                te->length = lend - lstart;                                     \
+                te->algo = INVFS_ALGO_CHILD;                                    \
+                te->zone = INVFS_ZONE_RAW;                                      \
+                te->block_id = (uint32_t)tr.n_chld;                             \
+                memcpy(tr.chld[tr.n_chld].addr, la, INVFS_RECIPE_ADDR_LEN);     \
+                tr.n_top++;                                                     \
+                tr.n_chld++;                                                    \
+                tr.leaf_n = 0;                                                  \
+            }                                                                   \
+        } while (0)
+
+        #define CONCAT_PUSH_SEG(ent_ptr) do {                                   \
+            if (tree_mode && tr.leaf_n >= tr.leaf_max) {                        \
+                CONCAT_FLUSH_LEAF();                                            \
+                if (!ok) break;                                                 \
+            }                                                                   \
+            if (tr.leaf_n >= tr.leaf_cap) {                                     \
+                size_t nc = tr.leaf_cap ? tr.leaf_cap * 2 : 64;                 \
+                if (tree_mode && nc > tr.leaf_max) nc = tr.leaf_max;            \
+                invfs_ast_block_entry *nl = (invfs_ast_block_entry *)realloc(   \
+                    tr.leaf_ents, nc * sizeof(*nl));                            \
+                if (!nl) { ok = 0; err_rc = -ENOMEM; break; }                   \
+                tr.leaf_ents = nl; tr.leaf_cap = nc;                            \
+            }                                                                   \
+            tr.leaf_ents[tr.leaf_n] = *(ent_ptr);                               \
+            tr.leaf_ents[tr.leaf_n].file_offset += dst_in.size;                 \
+            tr.leaf_ents[tr.leaf_n].block_id = (uint32_t)tr.leaf_n;             \
+            tr.leaf_n++;                                                        \
+        } while (0)
+
+        if (ok) {
+            if (src_alloc_fresh) {
+                for (size_t i = 0; i < mat_n && ok; i++)
+                    CONCAT_PUSH_SEG(&mat_ents[i]);
+            } else if (s_n_chld == 0) {
+                for (size_t i = 0; i < s_ents_n && ok; i++)
+                    CONCAT_PUSH_SEG(&s_ents[i]);
+            } else {
+                for (size_t si = 0; si < s_ents_n && ok; si++) {
+                    if (s_ents[si].algo == INVFS_ALGO_CHILD) {
+                        uint8_t *scblob = NULL;
+                        size_t scblen = 0, scn = 0;
+                        invfs_ast_hdr scah;
+                        const invfs_ast_block_entry *scents = NULL;
+                        if (!s_chld || s_ents[si].block_id >= s_n_chld ||
+                            vol_recipe_load(v,
+                                s_chld + (size_t)s_ents[si].block_id * sizeof(invfs_ast_child_ref),
+                                &scblob, &scblen) != 0 || !scblob ||
+                            vol_ast_recipe_parse(scblob, scblen, &scah, &scents, &scn) != 0 ||
+                            !scents) {
+                            vol_ast_recipe_parsed_free(&scah, scents);
+                            free(scblob);
+                            ok = 0;
+                            break;
+                        }
+                        for (size_t ci = 0; ci < scn && ok; ci++)
+                            CONCAT_PUSH_SEG(&scents[ci]);
+                        vol_ast_recipe_parsed_free(&scah, scents);
+                        free(scblob);
+                    } else {
+                        CONCAT_PUSH_SEG(&s_ents[si]);
+                    }
+                }
+            }
+        }
+
+        if (ok && tree_mode) {
+            do {
+                CONCAT_FLUSH_LEAF();
+            } while (0);
+        } else if (ok) {
+            for (size_t li = 0; li < tr.leaf_n; li++)
+                tr.leaf_ents[li].block_id = (uint32_t)li;
+        }
+
+        #undef CONCAT_PUSH_SEG
+        #undef CONCAT_FLUSH_LEAF
+
+        if (ok) {
+            uint8_t *new_blob = NULL;
+            size_t new_blen = 0;
+            uint8_t new_addr[INVFS_RECIPE_ADDR_LEN];
+            int sres = tree_mode
+                ? vol_ast_recipe_serialize_tree(dst_in.size + copy_len,
+                                                tr.top_ents, (uint32_t)tr.n_top,
+                                                tr.chld, (uint32_t)tr.n_chld,
+                                                &new_blob, &new_blen)
+                : vol_ast_recipe_serialize(dst_in.size + copy_len,
+                                           tr.leaf_ents, (uint32_t)tr.leaf_n,
+                                           &new_blob, &new_blen);
+            if (sres == 0 && vol_recipe_store(v, new_blob, new_blen, new_addr) == 0) {
+                /* All existing dst segments remain live in new_addr, so no old
+                 * data PBAs are retired on pure append. */
+                int prc = publish_recipe(v, dst, 1, dst_id, &dst_in,
+                                         dst_in.size + copy_len, new_addr,
+                                         NULL, 0, NULL, 0, old_addr, 0);
+                free(new_blob);
+                free(tr.leaf_ents);
+                free(tr.top_ents);
+                free(tr.chld);
+                if (src_alloc_fresh) {
+                    if (prc != 0) free_allocated_segs(v, mat_ents, mat_n);
+                    free(mat_ents);
+                } else {
+                    vol_ast_recipe_parsed_free(&sah, s_ents);
+                    free(sblob);
+                }
+                vol_ast_recipe_parsed_free(&dah, d_ents);
+                free(dblob);
+                if (prc == 0)
+                    return (ssize_t)copy_len;
+                return prc;
+            }
+            free(new_blob);
+        }
+
+        free(tr.leaf_ents);
+        free(tr.top_ents);
+        free(tr.chld);
+        if (src_alloc_fresh) {
+            free_allocated_segs(v, mat_ents, mat_n);
+            free(mat_ents);
+        } else {
+            vol_ast_recipe_parsed_free(&sah, s_ents);
+            free(sblob);
+        }
+        vol_ast_recipe_parsed_free(&dah, d_ents);
+        free(dblob);
+        if (!ok && err_rc == -ENOMEM)
+            return -ENOMEM;
     }
 
-    free(old_pbas);
-
-    /* General fallback for partial / mid-file / container / oversized ranges */
+    /* General fallback for partial / mid-file / container ranges */
     if ((size_t)copy_len != copy_len)
         return -E2BIG;
     return fallback_copy_via_wsession(v, src_id, off_in, dst, dst_exists,

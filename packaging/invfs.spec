@@ -10,7 +10,7 @@
 %{!?_unitdir: %global _unitdir /usr/lib/systemd/system}
 
 Name:           invfs
-Version:        0.7.0~rc9
+Version:        0.7.0~rc10
 Release:        1%{?dist}
 Summary:        Semantic content-addressed filesystem with a bit-exactness invariant
 
@@ -39,9 +39,8 @@ InvariantFS is a FUSE filesystem with a bit-exactness invariant: every
 compression is verified by decompress-and-compare before it is trusted;
 containers (ZIP/TAR, disk images) are decomposed into member inodes that
 flow through the whole codec pipeline recursively. Ships the CLI tools,
-the FUSE daemon, the system codecpacks, systemd sweep/verify timers
-(disabled by default) and a dracut module for booting from an
-InvariantFS root (rootfstype=invfs).
+the FUSE daemon, systemd sweep/verify timers (disabled by default) and a
+dracut module for booting from an InvariantFS root (rootfstype=invfs).
 
 %prep
 %autosetup
@@ -77,7 +76,6 @@ DESTDIR=%{buildroot} PREFIX=%{_prefix} \
 /usr/sbin/mkfs.invfs
 /usr/sbin/mount.invfs
 /usr/sbin/invf-boot-setup
-/usr/lib/invfs/codecpacks/
 %{_mandir}/man7/invarifs.7*
 %{_mandir}/man1/invf-*.1*
 %{_mandir}/man8/invf-*.8*

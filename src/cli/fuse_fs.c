@@ -4518,28 +4518,137 @@ static int invf_unlink(const char *path)
     return vol_write_enabled(g_vol) ? -ENOENT : -EROFS;
 }
 
-/* WP66 H3: fallocate stub. journald calls fallocate() on its journal
- * files; without this the kernel returns EOPNOTSUPP and journald gives
- * up. We return 0 (no-op) — the volume doesn't support hole-punch or
- * preallocation, but callers that only need "file exists and is long
- * enough" are satisfied.
- *
- * WP101: that answer was honest for mode 0 only. PUNCH_HOLE and
- * ZERO_RANGE also got 0, which is a LIE: the caller is told blocks were
- * released (or zeroed) and no block ever was. A caller that punches
- * holes to shrink a file — SQLite, the trim-style reclaimers, log
- * truncators — silently leaks, and df never moves. EOPNOTSUPP is the
- * answer those callers already know how to fall back from, so say it.
- * FALLOC_FL_* is not defined on every libc, hence the literals. */
+/* File TRIM / hole-punch / zero-range / preallocation.
+ * FALLOC_FL_* literals are used directly for portability across libcs:
+ *   0x01 = FALLOC_FL_KEEP_SIZE
+ *   0x02 = FALLOC_FL_PUNCH_HOLE (always pairs with KEEP_SIZE)
+ *   0x10 = FALLOC_FL_ZERO_RANGE */
 static int invf_fallocate(const char *path, int mode, off_t offset,
                           off_t length, struct fuse_file_info *fi)
 {
-    (void)path; (void)offset; (void)length; (void)fi;
-    /* 0x02 = PUNCH_HOLE, 0x10 = ZERO_RANGE, 0x01 = KEEP_SIZE pairs with
-     * either; none of them is a preallocation. */
-    if (mode & 0x02 || mode & 0x10)
+    wctx *c = fi ? (wctx *)(uintptr_t)fi->fh : NULL;
+    const char *rel = (c && c->name[0]) ? c->name :
+                      (path && path[0] == '/' ? path + 1 : path);
+    int is_keep = (mode & 0x01) != 0;
+    int is_punch = (mode & 0x02) != 0;
+    int is_zero = (mode & 0x10) != 0;
+    struct acreds tc;
+    int rc = 0;
+
+    if (mode & ~(0x01 | 0x02 | 0x10))
         return -EOPNOTSUPP;
-    return 0;
+    if (is_punch && is_zero)
+        return -EOPNOTSUPP;
+    if (is_punch && !is_keep)
+        return -EOPNOTSUPP;
+    if (offset < 0 || length <= 0)
+        return -EINVAL;
+    if (!rel || !rel[0] || fuse_reserved_name(path))
+        return -EINVAL;
+    if ((uint64_t)offset > MAX_FILE_SIZE ||
+        (uint64_t)length > MAX_FILE_SIZE - (uint64_t)offset)
+        return -EFBIG;
+    if (!vol_write_enabled(g_vol))
+        return -EROFS;
+
+    acreds_get(&tc);
+    if (!c) {
+        rc = perm_check_traversal_cred(&tc, path);
+        if (rc) return rc;
+        rc = perm_check_cred(&tc, path, W_OK);
+        if (rc) return rc;
+    }
+
+    /* KEEP_SIZE-only preallocation preserves the existing no-op fast path. */
+    if (!is_punch && !is_zero && is_keep)
+        return 0;
+
+    fg_write_arrived();
+    pthread_mutex_lock(&g_io_lock);
+    if (!g_vol || vol_io_latched(g_vol)) {
+        pthread_mutex_unlock(&g_io_lock);
+        return -EIO;
+    }
+
+    {
+        wctx *d;
+        while ((d = dirty_find_locked(rel)) != NULL) {
+            int crc = commit_wctx_locked(d);
+            if (crc != 0) {
+                pthread_mutex_unlock(&g_io_lock);
+                return crc;
+            }
+        }
+        if (c && c->ws) {
+            int crc = commit_wctx_locked(c);
+            if (crc != 0) {
+                pthread_mutex_unlock(&g_io_lock);
+                return crc;
+            }
+        }
+    }
+
+    {
+        uint64_t ino = 0;
+        invfs_inode in;
+        int frc = vol_find_rc(g_vol, rel, &ino);
+        if (frc < 0) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -EIO;
+        }
+        if (frc == 0 || !ino) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -ENOENT;
+        }
+        if (vol_inode_get(g_vol, ino, &in) != 1) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -EIO;
+        }
+        if (in.type == INVFS_ITYP_DIR) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -EISDIR;
+        }
+        if (in.type != 0 && in.type != INVFS_ITYP_REG) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -EINVAL;
+        }
+
+        uint64_t end = (uint64_t)offset + (uint64_t)length;
+        /* mode == 0 (preallocate without KEEP_SIZE) only needs to extend size. */
+        if (!is_punch && !is_zero && end <= in.size) {
+            pthread_mutex_unlock(&g_io_lock);
+            return 0;
+        }
+
+        invfs_wsession *ws = NULL;
+        if (!vol_write_begin(g_vol, rel, 0, &ws) || !ws) {
+            pthread_mutex_unlock(&g_io_lock);
+            return -ENOSPC;
+        }
+        if (is_punch) {
+            rc = vol_write_punch_hole(ws, (uint64_t)offset, (uint64_t)length);
+        } else if (is_zero) {
+            rc = vol_write_zero_range(ws, (uint64_t)offset, (uint64_t)length,
+                                      is_keep);
+        } else {
+            rc = vol_write_zero_range(ws, in.size, end - in.size, 0);
+        }
+        if (rc == 0)
+            rc = vol_write_commit(ws);
+        vol_write_abort(ws);
+
+        if (rc == 0) {
+            int do_strip = (c && c->strip_suid) || !tc.bypass;
+            if (do_strip)
+                strip_suid_on_vol_locked(rel);
+            vol_mark_pending(g_vol, vol_find(g_vol, rel));
+            vol_sync(g_vol);
+            table_sync_one_locked(rel);
+        }
+    }
+
+    pthread_mutex_unlock(&g_io_lock);
+    return rc == 0 ? 0 : wrc_eno(rc);
 }
 
 /* WP66 H3: ioctl stub for FS_IOC_GETFLAGS / FS_IOC_SETFLAGS.

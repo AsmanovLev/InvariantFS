@@ -1389,6 +1389,7 @@ static int vol_sweep_one_impl(invfs_volume *v, uint64_t inode_id,
                 zents && zn > 0) {
                 if (zah.num_children != 0) all_seg = 0;
                 for (zi = 0; zi < zn; zi++) {
+                    if (zents[zi].algo == INVFS_ALGO_HOLE) continue;
                     if (zents[zi].zone == INVFS_ZONE_RAW) has_raw = 1;
                     else has_nonraw = 1;
                     if (zents[zi].zone != INVFS_ZONE_TEXT &&
@@ -1603,7 +1604,8 @@ hybrid_segment_sweep:;
                 uint64_t old_pba = e->pba;
                 tasks[k].valid = 0;
 
-                if (e->zone != INVFS_ZONE_RAW || old_pba == 0)
+                if (e->algo == INVFS_ALGO_HOLE || e->zone != INVFS_ZONE_RAW ||
+                    old_pba == 0)
                     continue;
 
                 /* Check if already remapped */
@@ -2762,6 +2764,8 @@ static int wstats_cb(invfs_volume *v, uint64_t inode_id,
                         segdbg_add(1, ents[i].length, plen);
                     }
                 }
+            } else if (ents[i].algo == INVFS_ALGO_HOLE) {
+                /* sparse zero hole: 0 physical bytes on disk */
             } else {
                 uint64_t plen = 0;
                 uint64_t claimed_before = out->raw_used_bytes;

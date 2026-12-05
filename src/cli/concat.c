@@ -190,23 +190,6 @@ int main(int argc, char **argv)
                     S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
             goto fail;
         }
-
-        int fd = open(in_path, O_RDONLY);
-        if (fd < 0) {
-            fprintf(stderr, "invf-concat: %s: %s\n", in_path, strerror(errno));
-            goto fail;
-        }
-        inputs[i].fd = fd;
-
-        if (fstat(fd, &st) != 0) {
-            fprintf(stderr, "invf-concat: %s: %s\n", in_path, strerror(errno));
-            goto fail;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            fprintf(stderr, "invf-concat: %s: %s\n", in_path,
-                    S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
-            goto fail;
-        }
         if (st.st_dev != dst_dir_st.st_dev) {
             fprintf(stderr,
                     "invf-concat: '%s' is on a different filesystem from '%s'; "
@@ -257,13 +240,28 @@ int main(int argc, char **argv)
 
     off_t off_out = 0;
     for (size_t i = 0; i < n_in; i++) {
+        struct stat st;
+        int fd = open(inputs[i].path, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "invf-concat: %s: %s\n", inputs[i].path, strerror(errno));
+            goto fail;
+        }
+        inputs[i].fd = fd;
+        if (fstat(fd, &st) != 0) {
+            fprintf(stderr, "invf-concat: %s: %s\n", inputs[i].path, strerror(errno));
+            goto fail;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_dev != dst_dir_st.st_dev) {
+            fprintf(stderr, "invf-concat: %s changed incompatibly\n", inputs[i].path);
+            goto fail;
+        }
         off_t off_in = 0;
         off_t remaining = inputs[i].size;
         while (remaining > 0) {
             size_t chunk = (remaining > (off_t)SSIZE_MAX)
                            ? (size_t)SSIZE_MAX
                            : (size_t)remaining;
-            ssize_t n = copy_file_range(inputs[i].fd, &off_in,
+            ssize_t n = copy_file_range(fd, &off_in,
                                         out_fd, &off_out, chunk, 0);
             if (n < 0) {
                 if (errno == EINTR) {
@@ -280,6 +278,8 @@ int main(int argc, char **argv)
             }
             remaining -= (off_t)n;
         }
+        close(fd);
+        inputs[i].fd = -1;
     }
 
     while (fsync(out_fd) != 0) {

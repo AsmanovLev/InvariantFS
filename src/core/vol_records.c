@@ -142,6 +142,8 @@ int ast_owns_siblings(const invfs_ast_hdr *ah,
     if (!ents || nents == 0)
         return 1;
     algo = ents[0].algo;
+    if (algo == INVFS_ALGO_HOLE || algo == INVFS_ALGO_CHILD)
+        return 0;
 
     /* Codec registry driven: any container codec or pack owns siblings.
      * An algo this build cannot resolve (the pack is not loaded right now)

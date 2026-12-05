@@ -171,4 +171,97 @@ cmp -s "$WORK/host/want_rs.bin" "$WORK/host/swept_rs.bin" && pass "post-sweep mi
 
 "$B/invf-fsck" "$IMG" >/dev/null 2>&1 && pass "invf-fsck clean" || fail "invf-fsck reported damage"
 
+# ---- Live FUSE CHLD concat + fallocate TRIM leg (with INVFS_CHILD_SEGS=4) ----
+CHLD_IMG="$WORK/chld.img"
+CHLD_MNT="$WORK/mnt_chld"
+mkdir -p "$CHLD_MNT"
+if "$B/invf-mkfs" "$CHLD_IMG" 1 >/dev/null 2>&1; then
+    INVFS_CHILD_SEGS=4 "$B/invf-fuse" -f "$CHLD_IMG" "$CHLD_MNT" >/dev/null 2>&1 &
+    CHLD_PID=$!
+    mounted=0
+    for _ in $(seq 1 50); do
+        if mountpoint -q "$CHLD_MNT" 2>/dev/null; then
+            mounted=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$mounted" -eq 1 ]; then
+        dd if=/dev/urandom of="$WORK/host/p1.bin" bs=65536 count=6 status=none
+        dd if=/dev/urandom of="$WORK/host/p2.bin" bs=32768 count=13 status=none
+        cp "$WORK/host/p1.bin" "$CHLD_MNT/p1.bin"
+        cp "$WORK/host/p2.bin" "$CHLD_MNT/p2.bin"
+        if INVFS_CHILD_SEGS=4 "$B/invf-concat" "$CHLD_MNT/p1.bin" "$CHLD_MNT/p2.bin" "$CHLD_MNT/chld_cat.bin" >/dev/null 2>&1; then
+            pass "FUSE invf-concat across CHLD trees"
+        else
+            fail "FUSE invf-concat across CHLD trees failed"
+        fi
+        rm -f "$CHLD_MNT/p1.bin" "$CHLD_MNT/p2.bin"
+        cat "$WORK/host/p1.bin" "$WORK/host/p2.bin" > "$WORK/host/chld_want.bin"
+        cmp -s "$WORK/host/chld_want.bin" "$CHLD_MNT/chld_cat.bin" && pass "FUSE CHLD concat byte-exact" || fail "FUSE CHLD concat mismatch"
+
+        if command -v fallocate >/dev/null 2>&1; then
+            avail_before=$(df -Pk "$CHLD_MNT" | awk 'NR==2 {print $4}')
+            if fallocate -p -o 65536 -l 327680 "$CHLD_MNT/chld_cat.bin" 2>/dev/null; then
+                avail_after=$(df -Pk "$CHLD_MNT" | awk 'NR==2 {print $4}')
+                [ "${avail_after:-0}" -gt "${avail_before:-0}" ] && pass "fallocate -p reclaimed blocks live in df ($avail_before -> $avail_after KiB)" || fail "fallocate -p did not increase df free ($avail_before -> $avail_after)"
+            else
+                fail "fallocate -p failed on FUSE mount"
+            fi
+
+            if fallocate -z -n -o 524288 -l 65536 "$CHLD_MNT/chld_cat.bin" 2>/dev/null; then
+                pass "fallocate -z -n succeeded"
+            else
+                fail "fallocate -z -n failed"
+            fi
+
+            if fallocate -l 900000 "$CHLD_MNT/chld_cat.bin" 2>/dev/null && [ "$(stat -c%s "$CHLD_MNT/chld_cat.bin")" -eq 900000 ]; then
+                pass "fallocate extend mode=0 extended size to 900000"
+            else
+                fail "fallocate extend mode=0 failed"
+            fi
+
+            if fallocate -l 900000 "$CHLD_MNT/empty_ext.bin" 2>/dev/null && [ "$(stat -c%s "$CHLD_MNT/empty_ext.bin")" -eq 900000 ]; then
+                pass "fallocate extend mode=0 from 0 bytes across CHLD leaves ok"
+            else
+                fail "fallocate extend mode=0 from 0 bytes failed"
+            fi
+
+            if fallocate -c -o 0 -l 65536 "$CHLD_MNT/chld_cat.bin" 2>/dev/null; then
+                fail "fallocate --collapse-range unexpectedly succeeded"
+            else
+                pass "fallocate --collapse-range cleanly refused (EOPNOTSUPP)"
+            fi
+
+            python3 - "$WORK/host/chld_want.bin" <<'PYEOF'
+import sys
+p = sys.argv[1]
+with open(p, "r+b") as f:
+    f.seek(65536)
+    f.write(b"\x00" * 327680)
+    f.seek(524288)
+    f.write(b"\x00" * 65536)
+    f.seek(0, 2)
+    cur = f.tell()
+    if cur < 900000:
+        f.write(b"\x00" * (900000 - cur))
+PYEOF
+            cmp -s "$WORK/host/chld_want.bin" "$CHLD_MNT/chld_cat.bin" && pass "FUSE live chld_cat.bin byte-exact after punch/zero/extend" || fail "FUSE live chld_cat.bin mismatch after TRIM"
+        fi
+
+        fusermount3 -u "$CHLD_MNT" 2>/dev/null || fusermount -u "$CHLD_MNT" 2>/dev/null || umount "$CHLD_MNT" 2>/dev/null || true
+        wait "$CHLD_PID" 2>/dev/null || true
+
+        "$B/invf-cat" "$CHLD_IMG" chld_cat.bin "$WORK/host/off_chld_cat.bin" >/dev/null 2>&1 || fail "offline invf-cat chld_cat failed"
+        cmp -s "$WORK/host/chld_want.bin" "$WORK/host/off_chld_cat.bin" && pass "offline chld_cat.bin byte-exact after unmount" || fail "offline chld_cat.bin mismatch"
+        "$B/invf-fsck" "$CHLD_IMG" >/dev/null 2>&1 && pass "CHLD+TRIM volume invf-fsck clean" || fail "CHLD+TRIM invf-fsck reported damage"
+    else
+        kill "$CHLD_PID" 2>/dev/null || true
+        wait "$CHLD_PID" 2>/dev/null || true
+        fail "FUSE mount failed for CHLD+TRIM leg"
+    fi
+else
+    fail "invf-mkfs failed for CHLD+TRIM leg"
+fi
+
 [ "$fails" -eq 0 ] && exit 0 || exit 1

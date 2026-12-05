@@ -30,15 +30,142 @@ struct invfs_wsession {
     int      dirty;          /* any write/truncate landed */
     uint64_t *old_pbas;      /* WP-M8 : pbas owned by the old recipe */
     uint32_t old_n_ents;     /* WP-M8 : old entry count */
+    int      drop_old_recipe;/* retire old_recipe_addr wholesale (CHLD truncate/downgrade) */
+    uint8_t  old_recipe_addr[INVFS_RECIPE_ADDR_LEN];
     /* WP660: CHLD producer tree state */
     uint32_t child_segs;     /* span in segments per child (default INVFS_CHILD_SEGS_DEFAULT) */
     uint32_t cur_child;      /* child index currently held in ents (0..) */
+    int      cur_child_dirty;
+    int      chld_aliased;   /* 1 if an existing CHLD tree was aliased in place */
+    uint64_t orig_n_segs;    /* segment count covered by aliased old recipe */
     invfs_ast_block_entry *top_ents;
     uint32_t n_top_ents, cap_top_ents;
     invfs_ast_child_ref *chld;
     uint32_t n_chld, cap_chld;
+    invfs_ast_child_ref *old_chld;
+    uint32_t old_n_chld;
+    uint8_t *chld_dirty;     /* per-old-child dirty/truncated bit */
+    uint64_t *sess_pbas;     /* PBAs allocated by this uncommitted session */
+    uint32_t n_sess_pbas, cap_sess_pbas;
     invfs_wsession *next;    /* v->wsessions link (live sessions) */
 };
+
+static int sess_track_has(const invfs_wsession *s, uint64_t pba)
+{
+    if (!pba || !s->sess_pbas) return 0;
+    for (uint32_t i = 0; i < s->n_sess_pbas; i++)
+        if (s->sess_pbas[i] == pba) return 1;
+    return 0;
+}
+
+static int sess_track_add(invfs_wsession *s, uint64_t pba)
+{
+    if (!pba) return 0;
+    if (s->n_sess_pbas >= s->cap_sess_pbas) {
+        uint32_t nc = s->cap_sess_pbas ? s->cap_sess_pbas * 2 : 64;
+        uint64_t *np = realloc(s->sess_pbas, nc * sizeof(*np));
+        if (!np) return -1;
+        s->sess_pbas = np;
+        s->cap_sess_pbas = nc;
+    }
+    s->sess_pbas[s->n_sess_pbas++] = pba;
+    return 0;
+}
+
+static void sess_track_remove(invfs_wsession *s, uint64_t pba)
+{
+    if (!pba || !s->sess_pbas) return;
+    for (uint32_t i = 0; i < s->n_sess_pbas; i++) {
+        if (s->sess_pbas[i] == pba) {
+            s->sess_pbas[i] = s->sess_pbas[--s->n_sess_pbas];
+            return;
+        }
+    }
+}
+
+static void sess_free_tracked_pba(invfs_wsession *s, uint64_t pba)
+{
+    if (!pba || !sess_track_has(s, pba))
+        return;
+    sess_track_remove(s, pba);
+    uint64_t plen = 0;
+    if (seg_extent_checked(s->v, pba, &plen) == 0)
+        vol_free_blocks(s->v, pba, plen);
+}
+
+static void wsession_mark_child_dirty(invfs_wsession *s, uint32_t c)
+{
+    s->cur_child_dirty = 1;
+    if (s->chld_aliased && s->chld_dirty && c < s->old_n_chld)
+        s->chld_dirty[c] = 1;
+}
+
+static int u64_cmp_ws(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static size_t u64_dedup_sorted(uint64_t *arr, size_t n)
+{
+    if (n <= 1) return n;
+    qsort(arr, n, sizeof(*arr), u64_cmp_ws);
+    size_t w = 1;
+    for (size_t i = 1; i < n; i++)
+        if (arr[i] != arr[w - 1])
+            arr[w++] = arr[i];
+    return w;
+}
+
+static int u64_sorted_has(const uint64_t *arr, size_t n, uint64_t val)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (arr[mid] < val) lo = mid + 1;
+        else if (arr[mid] > val) hi = mid;
+        else return 1;
+    }
+    return 0;
+}
+
+static int collect_leaf_unique_pbas(invfs_volume *v,
+                                    const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                    uint64_t **out_arr, size_t *out_n)
+{
+    uint8_t *blob = NULL;
+    size_t blen = 0, n_ents = 0, cnt = 0;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    uint64_t *arr = NULL;
+
+    *out_arr = NULL;
+    *out_n = 0;
+    if (vol_recipe_load(v, addr, &blob, &blen) != 0 || !blob)
+        return -1;
+    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &n_ents) != 0 || !ents) {
+        free(blob);
+        return -1;
+    }
+    if (n_ents > 0) {
+        arr = malloc(n_ents * sizeof(*arr));
+        if (!arr) {
+            vol_ast_recipe_parsed_free(&ah, ents);
+            free(blob);
+            return -1;
+        }
+        for (size_t i = 0; i < n_ents; i++) {
+            if (ents[i].zone != INVFS_ZONE_TEXT && ents[i].pba)
+                arr[cnt++] = ents[i].pba;
+        }
+        cnt = u64_dedup_sorted(arr, cnt);
+    }
+    vol_ast_recipe_parsed_free(&ah, ents);
+    free(blob);
+    *out_arr = arr;
+    *out_n = cnt;
+    return 0;
+}
 
 
 /* 1 while a session for `name` is mid-flight: sweeps (all entry points)
@@ -204,20 +331,67 @@ static int wsession_stale(invfs_wsession *s)
  * own index (WP23: or a ZSTD chunk -- the adaptive RAW effort writes
  * those under fill pressure). Anything else (PPMD/batched/container/
  * pack/whole-file blobs) goes through the materialize path instead. */
-static int wsession_simple_old(const invfs_ast_hdr *ah,
-                               const invfs_ast_block_entry *ents)
+static int wsession_simple_leaf(const invfs_ast_hdr *ah,
+                                const invfs_ast_block_entry *ents,
+                                size_t n_ents, uint64_t base_seg)
 {
     uint32_t i;
     if (ah->num_children != 0) return 0;
-    for (i = 0; i < ah->num_blocks; i++) {
+    for (i = 0; i < (uint32_t)n_ents; i++) {
+        uint64_t abs_seg = base_seg + i;
         if (ents[i].length == 0 || ents[i].length > SEGMENT_SIZE ||
             ents[i].block_id != i || ents[i].block_offset != 0 ||
-            ents[i].file_offset != (uint64_t)i * SEGMENT_SIZE)
+            ents[i].file_offset != abs_seg * SEGMENT_SIZE)
             return 0;
-        if (ents[i].algo != INVFS_ALGO_NONE && ents[i].algo != INVFS_ALGO_LZ4 &&
-            ents[i].algo != INVFS_ALGO_ZSTD)
+        if (ents[i].algo == INVFS_ALGO_HOLE) {
+            if (ents[i].pba != 0) return 0;
+        } else if (ents[i].algo == INVFS_ALGO_NONE ||
+                   ents[i].algo == INVFS_ALGO_LZ4 ||
+                   ents[i].algo == INVFS_ALGO_ZSTD) {
+            if (ents[i].pba == 0) return 0;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int wsession_simple_old(const invfs_ast_hdr *ah,
+                               const invfs_ast_block_entry *ents)
+{
+    return wsession_simple_leaf(ah, ents, ah->num_blocks, 0);
+}
+
+static int wsession_can_alias_chld(uint64_t file_size,
+                                   const invfs_ast_block_entry *top_ents,
+                                   size_t n_top, uint32_t n_chld,
+                                   uint32_t def_child_segs,
+                                   uint32_t *out_child_segs)
+{
+    uint32_t cs = def_child_segs;
+    if (n_top == 0 || n_top != n_chld)
+        return 0;
+    if (n_top > 1) {
+        if (top_ents[0].length == 0 ||
+            (top_ents[0].length % SEGMENT_SIZE) != 0)
+            return 0;
+        uint64_t cand = top_ents[0].length / SEGMENT_SIZE;
+        if (cand < 1 || cand > INVFS_CHILD_SEGS_MAX)
+            return 0;
+        cs = (uint32_t)cand;
+    }
+    uint64_t span = (uint64_t)cs * SEGMENT_SIZE;
+    for (size_t i = 0; i < n_top; i++) {
+        uint64_t expect_off = (uint64_t)i * span;
+        uint64_t expect_len = (i + 1 < n_top) ? span : (file_size - expect_off);
+        if (top_ents[i].algo != INVFS_ALGO_CHILD ||
+            top_ents[i].block_id != (uint32_t)i ||
+            top_ents[i].file_offset != expect_off ||
+            top_ents[i].length != expect_len ||
+            top_ents[i].length == 0)
             return 0;
     }
+    *out_child_segs = cs;
     return 1;
 }
 
@@ -250,6 +424,23 @@ static int wsession_seal_child(invfs_wsession *s)
     if (s->n_ents == 0)
         return 0;
 
+    uint64_t cstart = (uint64_t)s->cur_child * s->child_segs * SEGMENT_SIZE;
+    uint64_t clen;
+    if (s->logical_size <= cstart)
+        clen = 0;
+    else if (s->logical_size - cstart < (uint64_t)s->child_segs * SEGMENT_SIZE)
+        clen = s->logical_size - cstart;
+    else
+        clen = (uint64_t)s->child_segs * SEGMENT_SIZE;
+
+    if (!s->cur_child_dirty && s->cur_child < s->n_chld) {
+        s->top_ents[s->cur_child].length = clen;
+        s->n_ents = 0;
+        if (s->touched)
+            memset(s->touched, 0, s->touched_cap);
+        return 0;
+    }
+
     uint64_t child_end = (uint64_t)(s->cur_child + 1) * s->child_segs * SEGMENT_SIZE;
     uint64_t child_file_size = (s->logical_size < child_end) ? s->logical_size : child_end;
     uint8_t *cblob = NULL;
@@ -267,6 +458,7 @@ static int wsession_seal_child(invfs_wsession *s)
 
     if (s->cur_child < s->n_chld) {
         memcpy(s->chld[s->cur_child].addr, caddr, INVFS_RECIPE_ADDR_LEN);
+        s->top_ents[s->cur_child].length = clen;
     } else {
         if (s->n_top_ents >= s->cap_top_ents) {
             uint32_t nc = s->cap_top_ents ? s->cap_top_ents * 2 : 16;
@@ -282,14 +474,6 @@ static int wsession_seal_child(invfs_wsession *s)
             s->chld = nch;
             s->cap_chld = nc;
         }
-        uint64_t cstart = (uint64_t)s->cur_child * s->child_segs * SEGMENT_SIZE;
-        uint64_t clen;
-        if (s->logical_size <= cstart)
-            clen = 0;
-        else if (s->logical_size - cstart < (uint64_t)s->child_segs * SEGMENT_SIZE)
-            clen = s->logical_size - cstart;
-        else
-            clen = (uint64_t)s->child_segs * SEGMENT_SIZE;
 
         invfs_ast_block_entry *te = &s->top_ents[s->n_top_ents];
         memset(te, 0, sizeof(*te));
@@ -306,6 +490,7 @@ static int wsession_seal_child(invfs_wsession *s)
     }
 
     s->n_ents = 0;
+    s->cur_child_dirty = 0;
     if (s->touched)
         memset(s->touched, 0, s->touched_cap);
     return 0;
@@ -323,6 +508,7 @@ static int wsession_switch_child(invfs_wsession *s, uint32_t target_child)
     }
 
     s->cur_child = target_child;
+    s->cur_child_dirty = 0;
     if (target_child < s->n_chld) {
         uint8_t *cblob = NULL;
         size_t cblen = 0;
@@ -505,12 +691,11 @@ static int wsession_write_seg_n(invfs_wsession *s, uint32_t j,
 
     phys_blocks = ((uint64_t)csize + 8 + INVFS_BLOCK_SIZE - 1) /
                   INVFS_BLOCK_SIZE;
-    /* A re-touch supersedes the session's OWN earlier write of j -- free
-     * it once the replacement is down. An ALIASED segment's pba belongs to
-     * the old record: never freed here (the commit's retire drops the old
-     * record's reference and frees exactly what the new record does not
-     * keep). */
-    if (rel_j < s->touched_cap && s->touched[rel_j] && s->ents[rel_j].pba) {
+    /* Track session-owned previous PBA so re-touching frees it cleanly,
+     * while aliased PBAs from the prior recipe wait for commit retire. */
+    if (rel_j < s->n_ents && s->ents[rel_j].pba &&
+        ((rel_j < s->touched_cap && s->touched[rel_j]) ||
+         sess_track_has(s, s->ents[rel_j].pba))) {
         prev_pba = s->ents[rel_j].pba;
         have_prev = 1;
     }
@@ -524,16 +709,15 @@ static int wsession_write_seg_n(invfs_wsession *s, uint32_t j,
         return -1;
     }
     free(cbuf);
-    /* superseded session segment: nothing references it once the entry
-     * moves, so free it now instead of leaving it for fsck */
+    if (sess_track_add(s, pba) != 0) {
+        vol_free_blocks(v, pba, phys_blocks);
+        return -1;
+    }
     if (have_prev) {
+        sess_track_remove(s, prev_pba);
         uint64_t plen = 0;
         if (seg_extent_checked(v, prev_pba, &plen) == 0)
             vol_free_blocks(v, prev_pba, plen);
-        /* CORRUPT_DEBUG: the pair that matters is (freed, allocated). A free
-         * of a block the FINAL row still names can only be seen by reading
-         * both numbers here and the committed row afterwards -- which is the
-         * leg5 trace this line exists for. */
         CD("SEG j=%u rel=%u new=%llu freed_prev=%llu touched=%d",
            j, rel_j, (unsigned long long)pba,
            (unsigned long long)prev_pba,
@@ -553,6 +737,7 @@ static int wsession_write_seg_n(invfs_wsession *s, uint32_t j,
     s->ents[rel_j].pba = pba;
     if (rel_j >= s->n_ents) s->n_ents = rel_j + 1;
     s->touched[rel_j] = 1;
+    wsession_mark_child_dirty(s, s->cur_child);
     if (j + 1 > s->mat_upto) s->mat_upto = j + 1;
     s->dirty = 1;
     return 0;
@@ -582,7 +767,9 @@ static int wsession_seg_current(invfs_wsession *s, uint32_t j,
     if (target_child == s->cur_child) {
         if (rel_j >= s->n_ents) return 0;
         if ((rel_j < s->touched_cap && s->touched[rel_j]) ||
-            (s->have_old && j < s->aliased_n)) {
+            (s->have_old && (uint64_t)j < s->orig_n_segs)) {
+            if (s->ents[rel_j].algo == INVFS_ALGO_HOLE)
+                return (s->ents[rel_j].pba == 0) ? 0 : -1;
             uint64_t pba = s->ents[rel_j].pba;
             uint32_t csize = 0;
             uint8_t *blob = NULL;
@@ -632,6 +819,12 @@ static int wsession_seg_current(invfs_wsession *s, uint32_t j,
             vol_ast_recipe_parsed_free(&cah, cents);
             free(cblob);
             return 0;
+        }
+        if (cents[rel_j].algo == INVFS_ALGO_HOLE) {
+            int okh = (cents[rel_j].pba == 0) ? 0 : -1;
+            vol_ast_recipe_parsed_free(&cah, cents);
+            free(cblob);
+            return okh;
         }
         uint64_t pba = cents[rel_j].pba;
         uint32_t csize = 0;
@@ -696,21 +889,21 @@ static int wsession_zero_fill(invfs_wsession *s, uint32_t from, uint32_t to)
 /* segments [0, filled) are readable in-session (aliased or written) */
 static uint32_t wsession_filled(const invfs_wsession *s)
 {
-    return s->mat_upto > s->aliased_n ? s->mat_upto : s->aliased_n;
+    uint32_t alias = s->chld_aliased ? (uint32_t)s->orig_n_segs : s->aliased_n;
+    return s->mat_upto > alias ? s->mat_upto : alias;
 }
 
 
 /* WP-M8: load a  file's previous content into the session from its
- * content-addressed recipe blob. Mirrors wsession_load_old's contract:
- * entries are copied into s->ents and aliased (their pbas stay owned by the
- * old recipe until commit, which frees the dropped ones). A missing/empty
- * recipe is an empty old file. */
+ * content-addressed recipe blob. */
 static int wsession_load_old_impl(invfs_wsession *s)
 {
     static const uint8_t zero_addr[INVFS_RECIPE_ADDR_LEN];
     invfs_inode in;
     invfs_ast_hdr ah;
     const invfs_ast_block_entry *ents = NULL;
+    const uint8_t *chld_raw = NULL;
+    uint32_t d_n_chld = 0;
     size_t nents = 0, i;
     uint8_t *blob = NULL;
     size_t blen = 0;
@@ -727,7 +920,9 @@ static int wsession_load_old_impl(invfs_wsession *s)
 
     if (vol_recipe_load(s->v, in.recipe_addr, &blob, &blen) != 0)
         return -1;
-    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &nents) != 0) {
+    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &nents) != 0 ||
+        vol_ast_recipe_children(blob, blen, &ah, &chld_raw, &d_n_chld) != 0) {
+        vol_ast_recipe_parsed_free(&ah, ents);
         free(blob);
         return -1;
     }
@@ -737,34 +932,84 @@ static int wsession_load_old_impl(invfs_wsession *s)
         return -1;        /* row/blob disagreement: corruption */
     }
 
-    /* Does the file being replaced own "name!..." siblings? The v2 loader
-     * answers the same question off the old record (vol_write.c:583) and
-     * the v2 commit retires them (:1131); on  they are real dirents, so
-     * the answer has to come from the recipe blob instead -- off the SAME
-     * ast_owns_siblings rule, or the two formats answer differently for
-     * the same file and the  one strands the siblings. Asked BEFORE the
-     * row is republished: this is the old content's recipe. */
     s->owns_siblings = ast_owns_siblings(&ah, ents, nents);
+    memcpy(s->old_recipe_addr, in.recipe_addr, INVFS_RECIPE_ADDR_LEN);
 
-    /* snapshot the old pbas so commit can free whatever the new recipe
-     * drops. WP78: TEXT entries name SHARED batch segments owned by the
-     * batch registry, so they are recorded as 0 (never freed here) --
-     * tz_gc reclaims a dead batch once no live member names it. */
-    s->old_n_ents = (uint32_t)nents;
-    if (nents) {
-        s->old_pbas = (uint64_t *)malloc(nents * sizeof(uint64_t));
-        if (!s->old_pbas) { vol_ast_recipe_parsed_free(&ah, ents); free(blob); return -1; }
-        for (i = 0; i < nents; i++)
-            s->old_pbas[i] = (ents[i].zone == INVFS_ZONE_TEXT)
-                           ? 0 : ents[i].pba;
-    }
-    if (s->truncating) {   /* content dropped; commit frees the old pbas */
-        vol_ast_recipe_parsed_free(&ah, ents);
-        free(blob);
-        return 0;
+    if (d_n_chld > 0) {
+        if (s->truncating) {
+            s->drop_old_recipe = 1;
+            vol_ast_recipe_parsed_free(&ah, ents);
+            free(blob);
+            return 0;
+        }
+        uint32_t detected_cs = s->child_segs;
+        if (wsession_can_alias_chld(ah.file_size, ents, nents, d_n_chld,
+                                    s->child_segs, &detected_cs)) {
+            uint8_t *c0blob = NULL;
+            size_t c0blen = 0, c0n = 0;
+            invfs_ast_hdr c0ah;
+            const invfs_ast_block_entry *c0ents = NULL;
+            if (vol_recipe_load(s->v, chld_raw, &c0blob, &c0blen) == 0 && c0blob &&
+                vol_ast_recipe_parse(c0blob, c0blen, &c0ah, &c0ents, &c0n) == 0 &&
+                c0ents && wsession_simple_leaf(&c0ah, c0ents, c0n, 0)) {
+                s->child_segs = detected_cs;
+                s->logical_size = ah.file_size;
+                s->orig_n_segs = (ah.file_size + SEGMENT_SIZE - 1) / SEGMENT_SIZE;
+                s->chld_aliased = 1;
+                s->cap_top_ents = (uint32_t)nents;
+                s->n_top_ents = (uint32_t)nents;
+                s->top_ents = malloc(s->cap_top_ents * sizeof(*s->top_ents));
+                s->cap_chld = d_n_chld;
+                s->n_chld = d_n_chld;
+                s->chld = malloc(s->cap_chld * sizeof(*s->chld));
+                s->old_n_chld = d_n_chld;
+                s->old_chld = malloc(d_n_chld * sizeof(*s->old_chld));
+                s->chld_dirty = calloc(d_n_chld, 1);
+                if (!s->top_ents || !s->chld || !s->old_chld || !s->chld_dirty ||
+                    wsession_grow(s, (uint32_t)c0n) != 0) {
+                    vol_ast_recipe_parsed_free(&c0ah, c0ents);
+                    free(c0blob);
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(blob);
+                    return -1;
+                }
+                memcpy(s->top_ents, ents, nents * sizeof(*s->top_ents));
+                memcpy(s->chld, chld_raw, (size_t)d_n_chld * sizeof(*s->chld));
+                memcpy(s->old_chld, chld_raw, (size_t)d_n_chld * sizeof(*s->old_chld));
+                memcpy(s->ents, c0ents, c0n * sizeof(*s->ents));
+                s->n_ents = (uint32_t)c0n;
+                s->cur_child = 0;
+                s->cur_child_dirty = 0;
+                s->mat_upto = (uint32_t)s->orig_n_segs;
+                vol_ast_recipe_parsed_free(&c0ah, c0ents);
+                free(c0blob);
+                vol_ast_recipe_parsed_free(&ah, ents);
+                free(blob);
+                return 0;
+            }
+            vol_ast_recipe_parsed_free(&c0ah, c0ents);
+            free(c0blob);
+        }
+        /* Non-aligned CHLD tree: retire whole old recipe on commit & materialize. */
+        s->drop_old_recipe = 1;
+    } else {
+        s->old_n_ents = (uint32_t)nents;
+        if (nents) {
+            s->old_pbas = (uint64_t *)malloc(nents * sizeof(uint64_t));
+            if (!s->old_pbas) { vol_ast_recipe_parsed_free(&ah, ents); free(blob); return -1; }
+            for (i = 0; i < nents; i++)
+                s->old_pbas[i] = (ents[i].zone == INVFS_ZONE_TEXT)
+                               ? 0 : ents[i].pba;
+        }
+        if (s->truncating) {   /* content dropped; commit frees the old pbas */
+            vol_ast_recipe_parsed_free(&ah, ents);
+            free(blob);
+            return 0;
+        }
     }
 
     s->logical_size = ah.file_size;
+    s->orig_n_segs = (ah.file_size + SEGMENT_SIZE - 1) / SEGMENT_SIZE;
     s->n_ents = (uint32_t)nents;
     if (nents) {
         s->cap_ents = (uint32_t)nents;
@@ -773,16 +1018,10 @@ static int wsession_load_old_impl(invfs_wsession *s)
         s->touched = (uint8_t *)calloc(s->touched_cap, 1);
         if (!s->ents || !s->touched) { vol_ast_recipe_parsed_free(&ah, ents); free(blob); return -1; }
         memcpy(s->ents, ents, nents * sizeof(*s->ents));
-        if (wsession_simple_old(&ah, s->ents)) {
+        if (d_n_chld == 0 && wsession_simple_old(&ah, s->ents)) {
             s->aliased_n = (uint32_t)nents;
             s->mat_upto = (uint32_t)nents;
         } else {
-            /* WP78: batched (TEXT) / container / whole-file content -- a
-             * write is an implicit downgrade to RAW, exactly like the v2
-             * path: re-read through the real read path in 64K windows and
-             * rebuild each as a fresh session segment. Aliasing the old
-             * entry while materializing touched ranges would leave an
-             * overlapping recipe (a TEXT entry covers the whole file). */
             uint32_t nseg = (uint32_t)((s->old_size + SEGMENT_SIZE - 1) /
                                        SEGMENT_SIZE);
             uint8_t *plain = malloc(SEGMENT_SIZE);
@@ -800,7 +1039,7 @@ static int wsession_load_old_impl(invfs_wsession *s)
                 memset(plain, 0, SEGMENT_SIZE);
                 got = vol_read_range(s->v, s->old_id, off, want, plain);
                 if (got != (int)want) { free(plain); vol_ast_recipe_parsed_free(&ah, ents); free(blob); return -1; }
-                rc = wsession_write_seg(s, i, plain);
+                rc = wsession_write_seg(s, (uint32_t)i, plain);
                 if (rc != 0) { free(plain); vol_ast_recipe_parsed_free(&ah, ents); free(blob); return rc; }
             }
             free(plain);
@@ -924,7 +1163,7 @@ int vol_write_range(invfs_wsession *ws, uint64_t offset,
     }
 
     for (j = first; j <= last && done < len; j++) {
-        size_t base = (size_t)j * SEGMENT_SIZE;
+        uint64_t base = (uint64_t)j * SEGMENT_SIZE;
         size_t seg_off = (size_t)(offset + done - base);
         size_t take = SEGMENT_SIZE - seg_off;
         if (take > len - done) take = len - done;
@@ -989,13 +1228,10 @@ int vol_write_truncate(invfs_wsession *ws, uint64_t len)
              * keeps owning them (the commit's retire frees the ones the new
              * record dropped). WP27: the pba rides in the session's entry. */
             for (j = keep; j < s->n_ents; j++) {
-                if (j < s->touched_cap && s->touched[j] && s->ents[j].pba) {
-                    uint64_t plen = 0;
-                    if (seg_extent_checked(s->v, s->ents[j].pba, &plen) == 0)
-                        vol_free_blocks(s->v, s->ents[j].pba, plen);
-                    /* WP-M9: the session's pba is gone -- clear the entry so a
-                     * later extend/write of this segment cannot free it a second
-                     * time (the shrink+extend matrix hits exactly this). */
+                if (s->ents[j].pba &&
+                    ((j < s->touched_cap && s->touched[j]) ||
+                     sess_track_has(s, s->ents[j].pba))) {
+                    sess_free_tracked_pba(s, s->ents[j].pba);
                     s->ents[j].pba = 0;
                     s->touched[j] = 0;
                 }
@@ -1003,46 +1239,83 @@ int vol_write_truncate(invfs_wsession *ws, uint64_t len)
             s->n_ents = keep;
             if (s->mat_upto > keep) s->mat_upto = keep;
             if (s->aliased_n > keep) s->aliased_n = keep;
+            if (s->orig_n_segs > keep) s->orig_n_segs = keep;
         }
     } else {
         uint32_t keep_child = len ? (uint32_t)((len - 1) / ((uint64_t)s->child_segs * SEGMENT_SIZE)) : 0;
+        uint32_t drop_from = (len == 0) ? 0 : (keep_child + 1);
         uint32_t c;
-        for (c = keep_child + 1; c < s->n_chld; c++)
-            vol_free_recipe_blocks(s->v, s->chld[c].addr, 0);
-        if (s->n_chld > keep_child + 1) s->n_chld = keep_child + 1;
-        if (s->n_top_ents > keep_child + 1) s->n_top_ents = keep_child + 1;
-        if (wsession_switch_child(s, keep_child) != 0) return -1;
-        uint32_t rel_keep = len ? (uint32_t)(((len + SEGMENT_SIZE - 1) / SEGMENT_SIZE) -
-                                             (uint64_t)keep_child * s->child_segs) : 0;
-        if (rel_keep < s->n_ents) {
-            for (j = rel_keep; j < s->n_ents; j++) {
-                if (j < s->touched_cap && s->touched[j] && s->ents[j].pba) {
-                    uint64_t plen = 0;
-                    if (seg_extent_checked(s->v, s->ents[j].pba, &plen) == 0)
-                        vol_free_blocks(s->v, s->ents[j].pba, plen);
-                    s->ents[j].pba = 0;
-                    s->touched[j] = 0;
+        for (c = drop_from; c < s->n_chld; c++) {
+            /* Free any blocks created inside this session for dropped leaves;
+             * aliased old leaves are retired cleanly at commit. */
+            if (s->n_sess_pbas > 0) {
+                uint64_t *up = NULL;
+                size_t nu = 0;
+                if (collect_leaf_unique_pbas(s->v, s->chld[c].addr, &up, &nu) == 0) {
+                    for (size_t ui = 0; ui < nu; ui++)
+                        sess_free_tracked_pba(s, up[ui]);
+                    free(up);
                 }
             }
-            s->n_ents = rel_keep;
+            if (s->chld_aliased && s->chld_dirty && c < s->old_n_chld)
+                s->chld_dirty[c] = 1;
         }
-        if (s->mat_upto > keep) s->mat_upto = keep;
+        if (len == 0) {
+            for (j = 0; j < s->n_ents; j++)
+                sess_free_tracked_pba(s, s->ents[j].pba);
+            s->n_chld = 0;
+            s->n_top_ents = 0;
+            s->n_ents = 0;
+            s->cur_child = 0;
+            s->cur_child_dirty = 0;
+            s->mat_upto = 0;
+            s->orig_n_segs = 0;
+        } else {
+            if (s->n_chld > keep_child + 1) s->n_chld = keep_child + 1;
+            if (s->n_top_ents > keep_child + 1) s->n_top_ents = keep_child + 1;
+            if (wsession_switch_child(s, keep_child) != 0) return -1;
+            uint32_t rel_keep = (uint32_t)(((len + SEGMENT_SIZE - 1) / SEGMENT_SIZE) -
+                                           (uint64_t)keep_child * s->child_segs);
+            if (rel_keep < s->n_ents) {
+                for (j = rel_keep; j < s->n_ents; j++) {
+                    if (s->ents[j].pba &&
+                        ((j < s->touched_cap && s->touched[j]) ||
+                         sess_track_has(s, s->ents[j].pba))) {
+                        sess_free_tracked_pba(s, s->ents[j].pba);
+                        s->ents[j].pba = 0;
+                        s->touched[j] = 0;
+                    }
+                }
+                s->n_ents = rel_keep;
+                wsession_mark_child_dirty(s, s->cur_child);
+            }
+            if (s->mat_upto > keep) s->mat_upto = keep;
+            if (s->orig_n_segs > keep) s->orig_n_segs = keep;
+        }
     }
     /* A mid-segment cut zeroes the tail of the surviving segment: bytes
-     * past the cut must read as zeros, never resurrected old content.
-     * The same applies at the old end of an extend (the hole is zeros). */
+     * past the cut must read as zeros, never resurrected old content. */
     {
         uint64_t cut = len < s->logical_size ? len : s->logical_size;
         if (cut % SEGMENT_SIZE != 0) {
             uint32_t j0 = (uint32_t)(cut / SEGMENT_SIZE);
-            if (j0 < s->n_ents) {
-                uint8_t plain[SEGMENT_SIZE];
-                rc = wsession_seg_current(s, j0, plain);
-                if (rc != 0) return rc;
-                memset(plain + (size_t)(cut % SEGMENT_SIZE), 0,
-                       SEGMENT_SIZE - (size_t)(cut % SEGMENT_SIZE));
-                rc = wsession_write_seg(s, j0, plain);
-                if (rc != 0) return rc;
+            uint32_t c0 = (uint32_t)(j0 / s->child_segs);
+            uint32_t r0 = (uint32_t)(j0 % s->child_segs);
+            if (s->n_chld > 0 && c0 != s->cur_child && wsession_switch_child(s, c0) != 0)
+                return -1;
+            if (r0 < s->n_ents) {
+                if (s->ents[r0].algo == INVFS_ALGO_HOLE) {
+                    s->ents[r0].length = (uint64_t)(cut % SEGMENT_SIZE);
+                    wsession_mark_child_dirty(s, s->cur_child);
+                } else {
+                    uint8_t plain[SEGMENT_SIZE];
+                    rc = wsession_seg_current(s, j0, plain);
+                    if (rc != 0) return rc;
+                    memset(plain + (size_t)(cut % SEGMENT_SIZE), 0,
+                           SEGMENT_SIZE - (size_t)(cut % SEGMENT_SIZE));
+                    rc = wsession_write_seg(s, j0, plain);
+                    if (rc != 0) return rc;
+                }
             }
         }
     }
@@ -1060,6 +1333,182 @@ int vol_write_truncate(invfs_wsession *ws, uint64_t len)
         }
     }
     s->logical_size = len;
+    s->dirty = 1;
+    return 0;
+}
+
+/* Set segment `j` as a sparse zero hole of `seg_len` bytes (no disk blocks). */
+static int wsession_set_hole_seg(invfs_wsession *s, uint32_t j, size_t seg_len)
+{
+    uint32_t target_child = (uint32_t)(j / s->child_segs);
+    uint32_t rel_j = (uint32_t)(j % s->child_segs);
+    if (target_child != s->cur_child) {
+        int rc = wsession_switch_child(s, target_child);
+        if (rc != 0) return rc;
+    }
+    if (wsession_grow(s, rel_j + 1) != 0) return -1;
+
+    if (rel_j < s->n_ents && s->ents[rel_j].pba &&
+        ((rel_j < s->touched_cap && s->touched[rel_j]) ||
+         sess_track_has(s, s->ents[rel_j].pba))) {
+        sess_free_tracked_pba(s, s->ents[rel_j].pba);
+    }
+
+    memset(&s->ents[rel_j], 0, sizeof(s->ents[rel_j]));
+    s->ents[rel_j].file_offset = (uint64_t)j * SEGMENT_SIZE;
+    s->ents[rel_j].length = (uint64_t)seg_len;
+    s->ents[rel_j].zone = INVFS_ZONE_RAW;
+    s->ents[rel_j].algo = INVFS_ALGO_HOLE;
+    s->ents[rel_j].block_id = rel_j;
+    s->ents[rel_j].block_offset = 0;
+    s->ents[rel_j].pba = 0;
+    if (rel_j >= s->n_ents) s->n_ents = rel_j + 1;
+    s->touched[rel_j] = 1;
+    wsession_mark_child_dirty(s, s->cur_child);
+    if (j + 1 > s->mat_upto) s->mat_upto = j + 1;
+    s->dirty = 1;
+    return 0;
+}
+
+static int plain_is_all_zero(const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (buf[i] != 0) return 0;
+    return 1;
+}
+
+static int wsession_zero_span_existing(invfs_wsession *s, uint64_t start,
+                                       uint64_t end)
+{
+    if (end <= start) return 0;
+    uint32_t first = (uint32_t)(start / SEGMENT_SIZE);
+    uint32_t last = (uint32_t)((end - 1) / SEGMENT_SIZE);
+
+    for (uint32_t j = first; j <= last; j++) {
+        uint64_t seg_base = (uint64_t)j * SEGMENT_SIZE;
+        uint64_t cur_len = s->logical_size - seg_base;
+        if (cur_len > SEGMENT_SIZE) cur_len = SEGMENT_SIZE;
+        uint64_t z_lo = start > seg_base ? start : seg_base;
+        uint64_t z_hi = end < (seg_base + cur_len) ? end : (seg_base + cur_len);
+        if (z_lo >= z_hi) continue;
+
+        uint32_t target_child = (uint32_t)(j / s->child_segs);
+        uint32_t rel_j = (uint32_t)(j % s->child_segs);
+        if (target_child != s->cur_child) {
+            int rc = wsession_switch_child(s, target_child);
+            if (rc != 0) return rc;
+        }
+        /* If already a zero hole with matching length, skip. */
+        if (rel_j < s->n_ents && s->ents[rel_j].algo == INVFS_ALGO_HOLE &&
+            s->ents[rel_j].length == cur_len)
+            continue;
+
+        if (z_lo == seg_base && z_hi == seg_base + cur_len) {
+            int rc = wsession_set_hole_seg(s, j, (size_t)cur_len);
+            if (rc != 0) return rc;
+        } else {
+            uint8_t plain[SEGMENT_SIZE];
+            int rc = wsession_seg_current(s, j, plain);
+            if (rc != 0) return rc;
+            memset(plain + (size_t)(z_lo - seg_base), 0,
+                   (size_t)(z_hi - z_lo));
+            if (plain_is_all_zero(plain, (size_t)cur_len))
+                rc = wsession_set_hole_seg(s, j, (size_t)cur_len);
+            else
+                rc = wsession_write_seg_n(s, j, plain, (size_t)cur_len);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+int vol_write_punch_hole(invfs_wsession *ws, uint64_t offset, uint64_t len)
+{
+    invfs_wsession *s = ws;
+    int rc;
+    if (!s || s->committed) return -1;
+    if (len == 0) return 0;
+    if (offset > MAX_FILE_SIZE || len > MAX_FILE_SIZE - offset) return -EFBIG;
+    rc = wsession_stale(s);
+    if (rc != 0) return rc;
+    rc = wsession_load_old(s);
+    if (rc != 0) return rc;
+    if (offset >= s->logical_size)
+        return 0;
+    uint64_t end = offset + len;
+    if (end > s->logical_size) end = s->logical_size;
+    return wsession_zero_span_existing(s, offset, end);
+}
+
+int vol_write_zero_range(invfs_wsession *ws, uint64_t offset, uint64_t len,
+                         int keep_size)
+{
+    invfs_wsession *s = ws;
+    int rc;
+    if (!s || s->committed) return -1;
+    if (len == 0) return 0;
+    if (offset > MAX_FILE_SIZE || len > MAX_FILE_SIZE - offset) return -EFBIG;
+    rc = wsession_stale(s);
+    if (rc != 0) return rc;
+    rc = wsession_load_old(s);
+    if (rc != 0) return rc;
+
+    uint64_t end = offset + len;
+    if (keep_size || end <= s->logical_size) {
+        if (offset >= s->logical_size)
+            return 0;
+        if (end > s->logical_size) end = s->logical_size;
+        return wsession_zero_span_existing(s, offset, end);
+    }
+
+    uint32_t last_seg = (uint32_t)((end - 1) / SEGMENT_SIZE);
+    uint64_t top_needed = ((uint64_t)last_seg + s->child_segs) / s->child_segs;
+    if (top_needed > MAX_SEGMENTS_V2)
+        return -EFBIG;
+
+    uint64_t old_sz = s->logical_size;
+    if (offset < old_sz) {
+        rc = wsession_zero_span_existing(s, offset, old_sz);
+        if (rc != 0) return rc;
+    }
+
+    /* Extend tail segment (if unaligned) and append zero-hole segments up to end. */
+    if (old_sz > 0 && (old_sz % SEGMENT_SIZE) != 0) {
+        uint32_t tail_j = (uint32_t)(old_sz / SEGMENT_SIZE);
+        uint64_t tail_base = (uint64_t)tail_j * SEGMENT_SIZE;
+        size_t new_seg_len = (size_t)((end - tail_base < SEGMENT_SIZE)
+                                      ? (end - tail_base) : SEGMENT_SIZE);
+        uint32_t tc = (uint32_t)(tail_j / s->child_segs);
+        uint32_t tr = (uint32_t)(tail_j % s->child_segs);
+        if (tc != s->cur_child && wsession_switch_child(s, tc) != 0)
+            return -1;
+        if (tr < s->n_ents && s->ents[tr].algo == INVFS_ALGO_HOLE) {
+            s->ents[tr].length = new_seg_len;
+            wsession_mark_child_dirty(s, s->cur_child);
+        } else {
+            uint8_t plain[SEGMENT_SIZE];
+            rc = wsession_seg_current(s, tail_j, plain);
+            if (rc != 0) return rc;
+            memset(plain + (size_t)(old_sz - tail_base), 0,
+                   new_seg_len - (size_t)(old_sz - tail_base));
+            if (plain_is_all_zero(plain, new_seg_len))
+                rc = wsession_set_hole_seg(s, tail_j, new_seg_len);
+            else
+                rc = wsession_write_seg_n(s, tail_j, plain, new_seg_len);
+            if (rc != 0) return rc;
+        }
+    }
+
+    /* Extend before appending holes so wsession_seal_child computes full child spans. */
+    s->logical_size = end;
+    uint32_t ext_first = (uint32_t)((old_sz + SEGMENT_SIZE - 1) / SEGMENT_SIZE);
+    for (uint32_t j = ext_first; j <= last_seg; j++) {
+        uint64_t base = (uint64_t)j * SEGMENT_SIZE;
+        size_t seg_len = (size_t)((end - base < SEGMENT_SIZE)
+                                  ? (end - base) : SEGMENT_SIZE);
+        rc = wsession_set_hole_seg(s, j, seg_len);
+        if (rc != 0) return rc;
+    }
     s->dirty = 1;
     return 0;
 }
@@ -1150,11 +1599,15 @@ static int vol_write_commit_impl(invfs_wsession *s)
             uint64_t tail = s->logical_size - base;
             if (tail > SEGMENT_SIZE) tail = SEGMENT_SIZE;
             if (s->ents[j].length != tail) {
-                uint8_t plain[SEGMENT_SIZE];
-                rc = wsession_seg_current(s, j, plain);
-                if (rc != 0) return rc;
-                rc = wsession_write_seg_n(s, j, plain, (size_t)tail);
-                if (rc != 0) return rc;
+                if (s->ents[j].algo == INVFS_ALGO_HOLE) {
+                    s->ents[j].length = tail;
+                } else {
+                    uint8_t plain[SEGMENT_SIZE];
+                    rc = wsession_seg_current(s, j, plain);
+                    if (rc != 0) return rc;
+                    rc = wsession_write_seg_n(s, j, plain, (size_t)tail);
+                    if (rc != 0) return rc;
+                }
             }
         }
     } else {
@@ -1170,11 +1623,16 @@ static int vol_write_commit_impl(invfs_wsession *s)
             uint64_t tail = s->logical_size - base;
             if (tail > SEGMENT_SIZE) tail = SEGMENT_SIZE;
             if (s->ents[rel_j].length != tail) {
-                uint8_t plain[SEGMENT_SIZE];
-                rc = wsession_seg_current(s, (uint32_t)abs_j, plain);
-                if (rc != 0) return rc;
-                rc = wsession_write_seg_n(s, (uint32_t)abs_j, plain, (size_t)tail);
-                if (rc != 0) return rc;
+                if (s->ents[rel_j].algo == INVFS_ALGO_HOLE) {
+                    s->ents[rel_j].length = tail;
+                    wsession_mark_child_dirty(s, s->cur_child);
+                } else {
+                    uint8_t plain[SEGMENT_SIZE];
+                    rc = wsession_seg_current(s, (uint32_t)abs_j, plain);
+                    if (rc != 0) return rc;
+                    rc = wsession_write_seg_n(s, (uint32_t)abs_j, plain, (size_t)tail);
+                    if (rc != 0) return rc;
+                }
             }
         }
     }
@@ -1240,31 +1698,118 @@ static int vol_write_commit_impl(invfs_wsession *s)
      * dedupe shares and sibling batch members, and only while this row is
      * still the live one. The superseded recipe blob page itself is left
      * for WP-M15. */
-    if (s->old_pbas) {
+    /* Retire dropped PBAs and update pba_ref incrementally. */
+    if (s->drop_old_recipe) {
+        if (memcmp(s->old_recipe_addr, addr, INVFS_RECIPE_ADDR_LEN) != 0)
+            vol_retire_recipe(v, id, s->old_recipe_addr, 0);
+        pba_ref_invalidate(v);
+    } else if (s->chld_aliased) {
+        uint64_t *ret_pbas = NULL;
+        size_t n_ret = 0, cap_ret = 0;
+
+        for (uint32_t c = 0; c < s->old_n_chld; c++) {
+            int dropped = (c >= s->n_chld);
+            if (!dropped && !(s->chld_dirty && s->chld_dirty[c]))
+                continue;
+            uint64_t *old_u = NULL, *new_u = NULL;
+            size_t n_old_u = 0, n_new_u = 0;
+            if (collect_leaf_unique_pbas(v, s->old_chld[c].addr, &old_u, &n_old_u) != 0) {
+                pba_ref_invalidate(v);
+                free(old_u);
+                continue;
+            }
+            if (!dropped && collect_leaf_unique_pbas(v, s->chld[c].addr, &new_u, &n_new_u) != 0) {
+                pba_ref_invalidate(v);
+                free(old_u);
+                free(new_u);
+                continue;
+            }
+            for (size_t k = 0; k < n_old_u; k++) {
+                if (!u64_sorted_has(new_u, n_new_u, old_u[k])) {
+                    if (n_ret == cap_ret) {
+                        size_t nc = cap_ret ? cap_ret * 2 : 64;
+                        uint64_t *nr = realloc(ret_pbas, nc * sizeof(*nr));
+                        if (nr) { ret_pbas = nr; cap_ret = nc; }
+                    }
+                    if (n_ret < cap_ret)
+                        ret_pbas[n_ret++] = old_u[k];
+                }
+            }
+            for (size_t k = 0; k < n_new_u; k++) {
+                if (!u64_sorted_has(old_u, n_old_u, new_u[k]))
+                    pba_ref_modify(v, new_u[k], +1);
+            }
+            free(old_u);
+            free(new_u);
+        }
+        for (uint32_t c = s->old_n_chld; c < s->n_chld; c++) {
+            uint64_t *new_u = NULL;
+            size_t n_new_u = 0;
+            if (collect_leaf_unique_pbas(v, s->chld[c].addr, &new_u, &n_new_u) == 0) {
+                for (size_t k = 0; k < n_new_u; k++)
+                    pba_ref_modify(v, new_u[k], +1);
+            }
+            free(new_u);
+        }
+        if (n_ret > 0)
+            vol_retire_pbas(v, id, ret_pbas, n_ret, NULL, 0);
+        free(ret_pbas);
+    } else if (s->n_chld > 0) {
+        /* Flat -> CHLD promotion or brand-new CHLD file: preserve old_pbas
+         * still referenced in new children and charge all child segments. */
         uint64_t *keep = NULL;
+        size_t n_keep = 0, cap_keep = 0;
+        for (uint32_t c = 0; c < s->n_chld; c++) {
+            uint64_t *cu = NULL;
+            size_t ncu = 0;
+            if (collect_leaf_unique_pbas(v, s->chld[c].addr, &cu, &ncu) == 0) {
+                for (size_t k = 0; k < ncu; k++) {
+                    pba_ref_modify(v, cu[k], +1);
+                    if (s->old_pbas) {
+                        if (n_keep == cap_keep) {
+                            size_t nc = cap_keep ? cap_keep * 2 : 128;
+                            uint64_t *nk = realloc(keep, nc * sizeof(*nk));
+                            if (nk) { keep = nk; cap_keep = nc; }
+                        }
+                        if (n_keep < cap_keep) keep[n_keep++] = cu[k];
+                    }
+                }
+            }
+            free(cu);
+        }
+        if (s->old_pbas)
+            vol_retire_pbas(v, id, s->old_pbas, s->old_n_ents, keep, n_keep);
+        free(keep);
+    } else {
+        if (s->old_pbas) {
+            uint64_t *keep = NULL;
+            if (s->n_ents > 0) {
+                keep = (uint64_t *)malloc(s->n_ents * sizeof *keep);
+                if (keep) {
+                    for (i = 0; i < s->n_ents; i++)
+                        keep[i] = s->ents[i].pba;
+                }
+            }
+            vol_retire_pbas(v, id, s->old_pbas, s->old_n_ents,
+                            keep, keep ? s->n_ents : 0);
+            free(keep);
+        }
         if (s->n_ents > 0) {
-            keep = (uint64_t *)malloc(s->n_ents * sizeof *keep);
-            if (keep) {
-                for (i = 0; i < s->n_ents; i++)
-                    keep[i] = s->ents[i].pba;
+            for (i = 0; i < s->n_ents; i++) {
+                if (s->ents[i].pba && s->ents[i].zone != INVFS_ZONE_TEXT)
+                    pba_ref_modify(v, s->ents[i].pba, +1);
             }
         }
-        vol_retire_pbas(v, id, s->old_pbas, s->old_n_ents,
-                        keep, keep ? s->n_ents : 0);
-        free(keep);
     }
     free(s->old_pbas);
     s->old_pbas = NULL;
+    free(s->old_chld); s->old_chld = NULL;
+    free(s->chld_dirty); s->chld_dirty = NULL;
+    free(s->sess_pbas); s->sess_pbas = NULL;
+    s->n_sess_pbas = s->cap_sess_pbas = 0;
 
-    /* Register new segments into pba_ref incrementally so the map stays exact
-     * without triggering an exhaustive O(N) full-filesystem walk on subsequent unlinks. */
-    if (s->n_ents > 0) {
-        for (i = 0; i < s->n_ents; i++) {
-            if (s->ents[i].pba && s->ents[i].zone != INVFS_ZONE_TEXT)
-                pba_ref_modify(v, s->ents[i].pba, +1);
-        }
-    }
-    pba_ref_validate(v);
+    if (!s->drop_old_recipe)
+        pba_ref_validate(v);
 
     /* Retire the superseded content's "name!..." siblings -- the leg the v2
      * commit has always had (vol_write_commit:1131, gated on the same
@@ -1340,20 +1885,20 @@ void vol_write_abort(invfs_wsession *ws)
     wsession_unlink(s);   /* drop the sweep guard BEFORE freeing: the volume
                            * list must never name a dead session */
     if (!s->committed) {
-        /* free exactly the segments this session itself wrote (touched);
-         * aliased entries belong to the old record, which stays live */
-        for (i = 0; s->touched && i < s->n_ents && i < s->touched_cap; i++) {
-            if (s->touched[i] && s->ents[i].pba) {
+        /* Free only the blocks allocated by this uncommitted session; aliased
+         * blocks belong to the live old recipe or CHLD leaves. */
+        for (i = 0; i < s->n_sess_pbas; i++) {
+            uint64_t pba = s->sess_pbas[i];
+            if (pba) {
                 uint64_t plen = 0;
-                if (seg_extent_checked(s->v, s->ents[i].pba, &plen) == 0)
-                    vol_free_blocks(s->v, s->ents[i].pba, plen);
+                if (seg_extent_checked(s->v, pba, &plen) == 0)
+                    vol_free_blocks(s->v, pba, plen);
             }
         }
-        if (s->n_chld > 0) {
-            for (i = 0; i < s->n_chld; i++)
-                vol_free_recipe_blocks(s->v, s->chld[i].addr, 0);
-        }
     }
+    free(s->sess_pbas);
+    free(s->old_chld);
+    free(s->chld_dirty);
     free(s->ents);
     free(s->touched);
     free(s->old_ext);

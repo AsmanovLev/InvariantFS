@@ -97,6 +97,15 @@ static int cut_decode_span(invfs_volume *v, uint64_t inode_id,
      * walk makes, for the same reason): neither is probed here. */
     if (e->zone == INVFS_ZONE_TEXT || e->algo == INVFS_ALGO_WINDOW_SRC)
         return -1;
+    if (e->algo == INVFS_ALGO_HOLE) {
+        if (e->pba != 0 || e->length > (uint64_t)128 * 1024 * 1024)
+            return -1;
+        dst = (uint8_t *)calloc(1, e->length ? (size_t)e->length : 1);
+        if (!dst)
+            return -1;
+        *out = dst;
+        return 0;
+    }
     pba = e->pba;
     if (pba == 0 || pba >= v->sb.total_blocks)
         return -1;
@@ -562,6 +571,8 @@ int vol_cut_span_ok(invfs_volume *v, const invfs_ast_block_entry *e)
     int rc;
     if (!v || !e)
         return -1;
+    if (e->algo == INVFS_ALGO_HOLE)
+        return (e->pba == 0) ? 1 : 0;
     if (e->zone == INVFS_ZONE_TEXT || e->algo == INVFS_ALGO_WINDOW_SRC ||
         e->pba == 0)
         return -1;

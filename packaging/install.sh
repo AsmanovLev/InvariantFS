@@ -13,8 +13,9 @@
 #                                    name silently dropped it from every
 #                                    package, fixed by the rename)
 #     tools/codecpacks/*.codecpack-> $PREFIX/lib/invfs/codecpacks
-#                                    (C helpers rebuilt from source when
-#                                     $CC is available)
+#                                    (opt-in only via WITH_CODECPACKS=1;
+#                                     disabled by default in packages so
+#                                     packs come via invf-pack / registry)
 #     packaging/man/*.[178]       -> $PREFIX/share/man/manN/<name>.<sec>.gz
 #     packaging/man/ru/*.[178]    -> $PREFIX/share/man/manN/ru/<name>.<sec>.gz
 #     packaging/systemd/*         -> $PREFIX/lib/systemd/system
@@ -29,7 +30,8 @@
 # same input is byte-identical.
 #
 # Knobs (env): PREFIX DESTDIR CC WITH_SYSTEMD=1 WITH_DRACUT=1
-#              WITH_MKINITCPIO=0 WITH_INITRAMFS_TOOLS=0 WITH_GZIP_MAN=1
+#              WITH_MKINITCPIO=0 WITH_INITRAMFS_TOOLS=0 WITH_CODECPACKS=0
+#              WITH_GZIP_MAN=1
 #
 # Options:
 #   --manifest <file>   append every installed path to <file> (one per line);
@@ -44,7 +46,7 @@ WITH_SYSTEMD=${WITH_SYSTEMD:-1}
 WITH_DRACUT=${WITH_DRACUT:-1}
 WITH_MKINITCPIO=${WITH_MKINITCPIO:-0}
 WITH_INITRAMFS_TOOLS=${WITH_INITRAMFS_TOOLS:-0}
-WITH_CODECPACKS=${WITH_CODECPACKS:-1}
+WITH_CODECPACKS=${WITH_CODECPACKS:-0}
 WITH_GZIP_MAN=${WITH_GZIP_MAN:-1}
 MANIFEST=
 

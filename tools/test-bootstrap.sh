@@ -45,7 +45,7 @@ check "dry-run does not install" "$TMP/dryrun.out" "DRY-RUN"
 echo "== 3. make release =="
 make -C "$ROOT" release >"$TMP/release.out" 2>&1 \
     && ok "make release" || { bad "make release"; tail -30 "$TMP/release.out"; }
-ART=$(ls "$ROOT"/dist/invfs-*-x86_64.tar.zst 2>/dev/null | head -1 || true)
+ART=$(ls -t "$ROOT"/dist/invfs-*-x86_64.tar.zst 2>/dev/null | head -1 || true)
 if [ -n "$ART" ] && [ -f "$ART" ]; then ok "artifact: ${ART##*/}"; else bad "no artifact produced"; fi
 [ -f "$ROOT/dist/SHA256SUMS" ] && ok "SHA256SUMS present" || bad "SHA256SUMS missing"
 check "sha256sums has artifact" "$ROOT/dist/SHA256SUMS" "$(basename "${ART:-x}")"

@@ -73,6 +73,7 @@ src/cli/fuse_fs.c:4264:SKIP
 src/cli/fuse_fs.c:4352:SKIP
 src/cli/fuse_fs.c:4387:SKIP
 src/cli/fuse_fs.c:4418:SKIP
+src/cli/fuse_fs.c:4644:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP
@@ -140,23 +141,23 @@ src/core/vol_cpack.c:5422:SKIP   # member commit (streamed): the member inode is
 src/core/vol_exer.c:267:ACTS
 src/core/vol_heat.c:687:SKIP
 src/core/vol_png.c:1247:SKIP
-src/core/vol_read.c:493:SKIP   # WP620 pngr_lane_pixels (NBLI half): a missing "name!nbli" reads EIO upstream, same shape as the :503 jxl twin -- the sibling a lane minted must exist
-src/core/vol_read.c:508:SKIP
-src/core/vol_read.c:982:SKIP
-src/core/vol_read.c:999:SKIP
-src/core/vol_read.c:1059:SKIP
-src/core/vol_read.c:1134:SKIP
-src/core/vol_read.c:1333:SKIP
-src/core/vol_read.c:1371:ACTS
-src/core/vol_read.c:1584:ACTS   # vol_read_named: the EXACT name decides. Found -> those are the bytes returned with status 0; absent -> the name is walked as a container path instead
-src/core/vol_read.c:1591:SKIP
-src/core/vol_read.c:1784:ACTS
+src/core/vol_read.c:503:SKIP   # WP620 pngr_lane_pixels (NBLI half): a missing "name!nbli" reads EIO upstream, same shape as the :513 jxl twin -- the sibling a lane minted must exist
+src/core/vol_read.c:518:SKIP
+src/core/vol_read.c:1002:SKIP
+src/core/vol_read.c:1019:SKIP
+src/core/vol_read.c:1079:SKIP
+src/core/vol_read.c:1154:SKIP
+src/core/vol_read.c:1353:SKIP
+src/core/vol_read.c:1391:ACTS
+src/core/vol_read.c:1604:ACTS   # vol_read_named: the EXACT name decides. Found -> those are the bytes returned with status 0; absent -> the name is walked as a container path instead
+src/core/vol_read.c:1611:SKIP
+src/core/vol_read.c:1804:ACTS
 src/core/vol_sweep.c:280:SKIP
 src/core/vol_sweep.c:613:ACTS
 src/core/vol_sweep.c:633:ACTS
 src/core/vol_sweep.c:685:ACTS   # WP620 two-way PNG branch: either lane sibling present keeps its codec (a miss runs the lane for the knob's codec)
-src/core/vol_sweep.c:2040:SKIP
-src/core/vol_sweep.c:2119:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
+src/core/vol_sweep.c:2042:SKIP
+src/core/vol_sweep.c:2121:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
 src/core/vol_textzone.c:808:SKIP
 src/core/vol_tier.c:304:SKIP
 src/core/volume.c:1283:SKIP   # reserve scan: direct .ivpack file lookup

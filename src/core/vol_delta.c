@@ -1192,30 +1192,19 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
          * volume damaged where the dedupe suite expects clean -- the deferral
          * leaks space that nothing collects before a sweep. Waiting keeps the
          * exact answer the rebuild gave, with the walk off this thread. */
+        int ready = 0;
         if (all_pba && !getenv("INVFS_RETIRE_SYNC_REBUILD")) {
             vol_pba_warmup_start(v);
             vol_pba_warmup_wait(v);
-            if (!vol_pba_is_ready(v)) {
-                static int warned_w;
-                if (DBG_RETIRE() || !warned_w) {
-                    fprintf(stderr, "invfs: retire: the reference map is not "
-                            "built and the warmup did not produce it, so %zu "
-                            "entr%s stay allocated rather than risk freeing "
-                            "blocks a live recipe names\n", n,
-                            n == 1 ? "y" : "ies");
-                    warned_w = 1;
-                }
-                for (i = 0; i < n; i++)
-                    dl_retire_free_ent(&list[i]);
-                free(list);
-                return;
-            }
-        } else {
+            ready = vol_pba_is_ready(v);
+        }
+        if (!ready) {
             pba_ref_reset(v);
             /* WP-LEG5-REBUILD-FAILED: the return value matters. A rebuild that
              * could not complete leaves an EMPTY (or partial) map, and the free
              * loop below then reads pba_ref_count() == 0 for every block -- which
-             * is the wrong-free direction this map exists to prevent. "Never free\n         * on doubt" has to be enforced here, at the only place where the doubt
+             * is the wrong-free direction this map exists to prevent. "Never free
+             * on doubt" has to be enforced here, at the only place where the doubt
              * is created: drop the batch (the blocks leak to the orphan collector,
              * which is the safe direction) and say so once. */
             if (pba_ref_ensure(v) != 0) {

@@ -14,7 +14,7 @@ on:
       tag:
         description: "Tag or version to build (defaults to latest release pin)"
         required: false
-        default: 'v0.7.0-rc9'
+        default: 'v0.7.0-rc10'
 
 permissions:
   contents: write
@@ -219,8 +219,8 @@ jobs:
             echo "  - arch: sudo pacman -U invfs-*.pkg.tar.zst";
             echo "  - fedora/rhel: sudo rpm -i invfs-*.rpm";
             echo "  - gentoo/void: ebuild/template recipes attached (source builds)";
-            echo "Codec/container packs are installed manually in this release:";
-            echo "  invf-pack install ./path/to/pack  (registry fetch: WP608, in progress)";
+            echo "Codec/container packs are installed separately from InvariantFS-registry:";
+            echo "  invf-pack install <pack>";
           } > assets/RELEASE-NOTES.txt
           ls assets/
       - name: publish GitHub release

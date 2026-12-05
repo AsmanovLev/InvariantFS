@@ -999,6 +999,9 @@ uint64_t vol_write_begin(invfs_volume *v, const char *name, int truncate,
 int  vol_write_range(invfs_wsession *ws, uint64_t offset,
                      const uint8_t *data, size_t len);
 int  vol_write_truncate(invfs_wsession *ws, uint64_t len);
+int  vol_write_punch_hole(invfs_wsession *ws, uint64_t offset, uint64_t len);
+int  vol_write_zero_range(invfs_wsession *ws, uint64_t offset, uint64_t len,
+                          int keep_size);
 /* read the session's current (uncommitted) logical view -- lets a mount
  * serve .write data before commit; returns bytes read or -1 */
 int  vol_write_read(invfs_wsession *ws, uint64_t offset,

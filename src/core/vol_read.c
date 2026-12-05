@@ -363,6 +363,16 @@ static void *decode_thread_worker(void *arg_) {
         uint8_t *blob;
         size_t dst_off = (size_t)e->file_offset;
 
+        if (e->algo == INVFS_ALGO_HOLE) {
+            if (e->pba != 0) {
+                a->err = -1;
+                return NULL;
+            }
+            if (e->length > 0)
+                memset(a->data + dst_off, 0, (size_t)e->length);
+            continue;
+        }
+
         uint64_t pba = e->pba;
         if (pba == 0 || pba >= a->v->sb.total_blocks) {
             a->err = -1;
@@ -736,6 +746,16 @@ static int vol_decode_ast_entries(invfs_volume *v, uint64_t inode_id,
                 uint8_t *blob;
                 size_t dst_off = (size_t)e->file_offset;
                 if (e->algo == INVFS_ALGO_CHILD) { if (vol_decode_child_full(v, inode_id, rn, e, data, 0) != 0) return -1; continue; }
+                if (e->algo == INVFS_ALGO_HOLE) {
+                    if (e->pba != 0) {
+                        fprintf(stderr, "hole pba nonzero: inode %llu seg %u\n",
+                                (unsigned long long)inode_id, e->block_id);
+                        return -1;
+                    }
+                    if (e->length > 0)
+                        memset(data + dst_off, 0, (size_t)e->length);
+                    continue;
+                }
                 /* Batch member: a slice of a shared batch (PPMd text,
                  * ZSTD/ZSTD_BCJ binary), decoded and cached by pba (heap
                  * only -- see vol_read_text_slice) */
@@ -1899,6 +1919,17 @@ static int read_range(invfs_volume *v, uint64_t inode_id, uint64_t offset,
                     free(cblob); free(all); vol_ast_recipe_parsed_free(&ah, ents); free(blob);
                     return -1;
                 }
+                if (ce->algo == INVFS_ALGO_HOLE) {
+                    if (ce->pba != 0) {
+                        vol_ast_recipe_parsed_free(&cah, cents);
+                        free(cblob); free(all); vol_ast_recipe_parsed_free(&ah, ents); free(blob);
+                        return -1;
+                    }
+                    cwant = (size_t)(chi - clo);
+                    memset((uint8_t *)buf + (size_t)(clo - offset), 0, cwant);
+                    got += cwant;
+                    continue;
+                }
                 if (ce->zone == INVFS_ZONE_TEXT && tz_batch_algo(ce->algo)) {
                     cwant = (size_t)(chi - clo);
                     if (vol_read_text_slice(v, inode_id, ce, clo - cseg_lo,
@@ -1972,6 +2003,18 @@ static int read_range(invfs_volume *v, uint64_t inode_id, uint64_t offset,
             }
             vol_ast_recipe_parsed_free(&cah, cents);
             free(cblob);
+            continue;
+        }
+
+        /* sparse zero hole: zero-fill requested window without disk I/O */
+        if (e->algo == INVFS_ALGO_HOLE) {
+            if (e->pba != 0) {
+                free(all); vol_ast_recipe_parsed_free(&ah, ents); free(blob);
+                return -1;
+            }
+            want = (size_t)(hi - lo);
+            memset((uint8_t *)buf + (size_t)(lo - offset), 0, want);
+            got += want;
             continue;
         }
 

@@ -128,11 +128,12 @@ assert_tree() {
     if [ -n "$sbmiss" ]; then fail "$label: missing/non-exec sbin front-ends:$sbmiss"
     else pass "$label: sbin front-ends present + exec"; fi
 
-    # --- codecpack helpers ---
-    nhelp=$(find "$root/usr/lib/invfs/codecpacks" -name bin -type d 2>/dev/null | wc -l)
-    hlist=$(find "$root/usr/lib/invfs/codecpacks" -path '*/bin/*' -type f 2>/dev/null | wc -l)
-    if [ "$hlist" -lt 8 ]; then fail "$label: only $hlist codecpack helpers installed"
-    else pass "$label: $hlist codecpack helpers across $nhelp packs"; fi
+    # --- codecpacks must NOT be bundled inside distro packages ---
+    if [ -e "$root/usr/lib/invfs/codecpacks" ]; then
+        fail "$label: unexpected bundled codecpacks under $root/usr/lib/invfs/codecpacks"
+    else
+        pass "$label: no bundled codecpacks (installed separately via invf-pack)"
+    fi
 
     # --- MAN PAGES: present, gzipped, right path, including ru/ ---
     mandir="$root/usr/share/man"

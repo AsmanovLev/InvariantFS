@@ -20,7 +20,7 @@
  * (measured: PKGBUILD looked for invfs-v0.6.12-x86_64 while the tree was
  * already v0.7.0). A tagged tree reports the tag through git describe; this
  * fallback only matters for a tarball built without .git. */
-#define INVFS_VERSION_STRING "v0.7.0-rc9"
+#define INVFS_VERSION_STRING "v0.7.0-rc10"
 #endif
 #ifndef INVFS_BUILD_DATE
 #define INVFS_BUILD_DATE "2026-11-02"
@@ -144,6 +144,9 @@
  * the default INVFS_CHILD_SEGS) instead of 2^24 segment entries per recipe.
  * 27 was the first free id (builtins 0..15, packs 16..23, WINDOW_SRC 24, NBLI
  * 25, holes reserved 26, tests 40/41). */
+/* 26 was reserved for sparse zero holes (pba == 0, block_offset == 0): reads
+ * back as length zero bytes without touching disk blocks. */
+#define INVFS_ALGO_HOLE  26u
 #define INVFS_ALGO_CHILD 27
 
 /* Storage-class flag (WP10): persisted as internal xattr "invfs.class" in the

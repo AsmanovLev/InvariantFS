@@ -1954,17 +1954,11 @@ flakey:
 # ---- release --------------------------------------------------------------
 # Build the host-installer release artifact consumed by packaging/bootstrap.sh
 # and by the Arch/Gentoo/Void recipes:
-#   dist/invfs-<ver>-<arch>.tar.zst   (bin + codecpacks + packaging tree)
+#   dist/invfs-<ver>-<arch>.tar.zst   (bin + packaging tree; codecpacks come
+#                                      separately via invf-pack / registry)
 #   dist/SHA256SUMS
 #   dist/SHA256SUMS.sig   (detached ed25519, when SIGNING_KEY is given)
 # bootstrap.sh downloads all of it and verifies SHA256 before unpack/exec.
-#
-# WP114: `helpers` is now a prerequisite. The artifact ships the codecpack
-# C helpers and packaging/install.sh ships whatever the Makefile built
-# (it used to re-derive the compile itself, with a link line that could not
-# resolve qcow2's deflate_repro objects, so the install aborted at exit 1 on
-# any host with a compiler). Without `helpers` in the artifact there is
-# nothing for install.sh to ship and every pack silently degrades.
 #
 # Signing is opt-in and never silently skipped: without SIGNING_KEY the
 # artifact is unsigned and the build says so on stdout, because an unsigned
@@ -1988,7 +1982,7 @@ SIGNING_KEY ?=
 unflag:
 	rm -f $(OBJ)/.cd-1 $(OBJ)/.perf-1
 
-release: unflag all helpers
+release: unflag all
 	rm -rf $(RELEASE_DIR) $(DIST)/$(RELEASE_NAME).tar.zst $(DIST)/SHA256SUMS \
 	       $(DIST)/SHA256SUMS.sig
 	mkdir -p $(RELEASE_DIR)/tools $(RELEASE_DIR)/bin
@@ -2019,7 +2013,6 @@ release: unflag all helpers
 	      $(RELEASE_DIR)/packaging/debian/changelog \
 	      $(RELEASE_DIR)/packaging/debian/copyright \
 	      $(RELEASE_DIR)/packaging/debian/install
-	cp -a tools/codecpacks $(RELEASE_DIR)/tools/codecpacks
 	cp -a tools/sbin $(RELEASE_DIR)/tools/sbin
 	install -m755 tools/mkinitramfs.sh tools/initramfs-init.sh tools/verify-initramfs.sh $(RELEASE_DIR)/tools/
 	install -m755 bin/busybox-static $(RELEASE_DIR)/bin/

@@ -15,7 +15,6 @@ Description: semantic content-addressed filesystem (bit-exact invariant)
  decompress-and-compare before it is trusted. Containers (ZIP/TAR, disk
  images) are decomposed into member inodes that flow through the whole
  codec pipeline recursively; transcodes happen only where bit-exactness
- is proven per file. Ships the CLI tools, the FUSE daemon, the system
- codecpacks, systemd sweep/verify timers (disabled by default) and an
- initramfs-tools hook for booting from an InvariantFS root
- (rootfstype=invfs).
+ is proven per file. Ships the CLI tools, the FUSE daemon, systemd
+ sweep/verify timers (disabled by default) and an initramfs-tools hook
+ for booting from an InvariantFS root (rootfstype=invfs).

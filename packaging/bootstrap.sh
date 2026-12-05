@@ -798,7 +798,10 @@ do_uninstall() {
         fi
     done < "$list"
     # prune now-empty ancestor directories, deepest first, never above prefix
+    # (include $MANIFEST itself so its parent dir, e.g. $PREFIX/lib/invfs
+    # when no codecpacks were bundled, is pruned too).
     rm -f "$MANIFEST"
+    printf '%s\n' "$MANIFEST" >> "$list"
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         d=$(dirname "$p")

@@ -116,9 +116,10 @@ int main(void)
     /* A segment in no child's bitmap at all. */
     check("fresh(5,5) [child 2 rel 1, not mine]", wsess_fresh_segments(ws, 5, 5), 1);
 
-    /* A range that crosses children: the two of child 3 (segments 6,7) are the
-     * only ones this session can materialize, so 4..5 must still count. */
-    check("fresh(4,7) [children 2 and 3]", wsess_fresh_segments(ws, 4, 7), 2);
+    /* A range that crosses children: only segment 7 in child 3 was written by
+     * this session (segment 6 in child 3 stays an untouched alias under CHLD
+     * write aliasing, and 4..5 live in child 2), so 4..6 all need fresh slots. */
+    check("fresh(4,7) [children 2 and 3]", wsess_fresh_segments(ws, 4, 7), 3);
 
     vol_write_abort(ws);
     vol_close(v);

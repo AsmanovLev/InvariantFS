@@ -229,61 +229,80 @@ int main(int argc, char **argv)
     /* Leg 5: Depth refusal (nested CHLD is a loud EIO, never zeros) */
     printf("=== Leg 5: Depth refusal ===\n");
     {
-        /* Create an innermost flat child */
-        size_t dsz = SEGMENT_SIZE;
-        uint8_t dbyte[SEGMENT_SIZE];
-        memset(dbyte, 0x42, sizeof dbyte);
-        uint64_t fid = vol_write_bulk(v, "leaf.bin", dbyte, dsz, NULL);
-        ok(fid != 0, "wrote leaf file");
-        invfs_inode fin;
-        ok(vol_inode_get(v, fid, &fin) > 0, "got leaf inode");
+        char bad_img[512];
+        char cmd[600];
+        invfs_volume *v5 = NULL;
+        int err5 = 0;
+        snprintf(bad_img, sizeof bad_img, "%s/invfs-chld-bad-nested.img", dir);
+        snprintf(cmd, sizeof cmd, "./bin/invf-mkfs %s 100 >/dev/null 2>&1", bad_img);
+        ok(system(cmd) == 0, "mkfs isolated nested-CHLD image");
+        v5 = vol_open(bad_img, &err5);
+        ok(v5 != NULL, "opened isolated nested-CHLD image");
 
-        /* Middle: reference to leaf */
-        invfs_ast_block_entry me;
-        memset(&me, 0, sizeof me);
-        me.length = dsz;
-        me.algo = INVFS_ALGO_CHILD;
-        me.block_id = 0;
-        invfs_ast_child_ref mref;
-        memcpy(mref.addr, fin.recipe_addr, INVFS_RECIPE_ADDR_LEN);
-        uint8_t *mblob = NULL;
-        size_t mlen = 0;
-        ok(vol_ast_recipe_serialize_tree(dsz, &me, 1, &mref, 1, &mblob, &mlen) == 0,
-           "serialized middle child recipe (depth 1)");
-        uint8_t maddr[INVFS_RECIPE_ADDR_LEN];
-        ok(vol_recipe_store(v, mblob, mlen, maddr) == 0, "stored middle child");
-        free(mblob);
+        if (v5) {
+            /* Create an innermost flat child */
+            size_t dsz = SEGMENT_SIZE;
+            uint8_t dbyte[SEGMENT_SIZE];
+            memset(dbyte, 0x42, sizeof dbyte);
+            uint64_t fid = vol_write_bulk(v5, "leaf.bin", dbyte, dsz, NULL);
+            ok(fid != 0, "wrote leaf file");
+            invfs_inode fin;
+            ok(vol_inode_get(v5, fid, &fin) > 0, "got leaf inode");
 
-        /* Top: reference to middle -> depth 2! */
-        invfs_ast_block_entry te;
-        memset(&te, 0, sizeof te);
-        te.length = dsz;
-        te.algo = INVFS_ALGO_CHILD;
-        te.block_id = 0;
-        invfs_ast_child_ref tref;
-        memcpy(tref.addr, maddr, INVFS_RECIPE_ADDR_LEN);
-        uint8_t *tblob = NULL;
-        size_t tlen = 0;
-        ok(vol_ast_recipe_serialize_tree(dsz, &te, 1, &tref, 1, &tblob, &tlen) == 0,
-           "serialized top recipe with nested CHLD child");
-        uint8_t taddr[INVFS_RECIPE_ADDR_LEN];
-        ok(vol_recipe_store(v, tblob, tlen, taddr) == 0, "stored top recipe");
-        free(tblob);
+            /* Middle: reference to leaf */
+            invfs_ast_block_entry me;
+            memset(&me, 0, sizeof me);
+            me.length = dsz;
+            me.algo = INVFS_ALGO_CHILD;
+            me.block_id = 0;
+            invfs_ast_child_ref mref;
+            memcpy(mref.addr, fin.recipe_addr, INVFS_RECIPE_ADDR_LEN);
+            uint8_t *mblob = NULL;
+            size_t mlen = 0;
+            ok(vol_ast_recipe_serialize_tree(dsz, &me, 1, &mref, 1, &mblob, &mlen) == 0,
+               "serialized middle child recipe (depth 1)");
+            uint8_t maddr[INVFS_RECIPE_ADDR_LEN];
+            ok(vol_recipe_store(v5, mblob, mlen, maddr) == 0, "stored middle child");
+            free(mblob);
 
-        /* Create inode pointing to this top recipe */
-        uint64_t bad_id = vol_create_content_node(v, "bad_nested.bin", dsz, taddr);
-        ok(bad_id != 0, "created bad_nested.bin inode");
+            /* Top: reference to middle -> depth 2! */
+            invfs_ast_block_entry te;
+            memset(&te, 0, sizeof te);
+            te.length = dsz;
+            te.algo = INVFS_ALGO_CHILD;
+            te.block_id = 0;
+            invfs_ast_child_ref tref;
+            memcpy(tref.addr, maddr, INVFS_RECIPE_ADDR_LEN);
+            uint8_t *tblob = NULL;
+            size_t tlen = 0;
+            ok(vol_ast_recipe_serialize_tree(dsz, &te, 1, &tref, 1, &tblob, &tlen) == 0,
+               "serialized top recipe with nested CHLD child");
+            uint8_t taddr[INVFS_RECIPE_ADDR_LEN];
+            ok(vol_recipe_store(v5, tblob, tlen, taddr) == 0, "stored top recipe");
+            free(tblob);
 
-        /* Attempting to read bad_nested.bin MUST FAIL loudly (-1), never return zeros */
-        uint8_t *bad_data = NULL;
-        size_t bad_len = 0;
-        ok(vol_read_file(v, bad_id, &bad_data, &bad_len) != 0,
-           "vol_read_file refused nested CHLD (depth limit)");
-        ok(bad_data == NULL, "no data allocated on refused read");
+            /* Create inode pointing to this top recipe */
+            uint64_t bad_id = vol_create_content_node(v5, "bad_nested.bin", dsz, taddr);
+            ok(bad_id != 0, "created bad_nested.bin inode");
 
-        uint8_t bad_buf[SEGMENT_SIZE];
-        int brc = vol_read_range(v, bad_id, 0, sizeof bad_buf, bad_buf);
-        ok(brc != (int)sizeof bad_buf, "vol_read_range refused nested CHLD (EIO, not zeros)");
+            /* Attempting to read bad_nested.bin MUST FAIL loudly (-1), never return zeros */
+            uint8_t *bad_data = NULL;
+            size_t bad_len = 0;
+            ok(vol_read_file(v5, bad_id, &bad_data, &bad_len) != 0,
+               "vol_read_file refused nested CHLD (depth limit)");
+            ok(bad_data == NULL, "no data allocated on refused read");
+
+            uint8_t bad_buf[SEGMENT_SIZE];
+            int brc = vol_read_range(v5, bad_id, 0, sizeof bad_buf, bad_buf);
+            ok(brc != (int)sizeof bad_buf, "vol_read_range refused nested CHLD (EIO, not zeros)");
+
+            invfs_fsck_report bad_rep;
+            memset(&bad_rep, 0, sizeof bad_rep);
+            ok(vol_fsck_scan(v5, &bad_rep, 0) == 0 && bad_rep.damaged != 0 && bad_rep.recipe_bad >= 1,
+               "vol_fsck_scan flags nested CHLD as damaged");
+            vol_close(v5);
+        }
+        remove(bad_img);
     }
 
     /* Leg 6: Truncate across child spans */

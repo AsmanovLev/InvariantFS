@@ -1002,13 +1002,65 @@ out:
     return sealed_any ? 0 : 1;
 }
 
+static int tz_collect_live_recipe(invfs_volume *v,
+                                  const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                  unsigned depth, uint64_t **live_io,
+                                  size_t *n_io, size_t *cap_io)
+{
+    uint8_t *blob = NULL;
+    size_t blen = 0, ne = 0, j;
+    invfs_ast_hdr ah;
+    const invfs_ast_block_entry *ents = NULL;
+    const uint8_t *chld = NULL;
+    uint32_t n_chld = 0;
+
+    if (depth > INVFS_AST_CHILD_DEPTH_MAX)
+        return 0;
+    if (vol_recipe_load(v, addr, &blob, &blen) != 0 || !blob) {
+        free(blob);
+        return 0;
+    }
+    if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &ne) == 0 && ents &&
+        vol_ast_recipe_children(blob, blen, &ah, &chld, &n_chld) == 0) {
+        for (j = 0; j < ne; j++) {
+            if (ents[j].algo == INVFS_ALGO_CHILD) {
+                if (chld && ents[j].block_id < n_chld &&
+                    tz_collect_live_recipe(v,
+                        chld + (size_t)ents[j].block_id * sizeof(invfs_ast_child_ref),
+                        depth + 1, live_io, n_io, cap_io) != 0) {
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(blob);
+                    return -1;
+                }
+                continue;
+            }
+            if (ents[j].zone != INVFS_ZONE_TEXT || !ents[j].pba) continue;
+            if (*n_io == *cap_io) {
+                size_t nc = *cap_io ? *cap_io * 2 : 64;
+                uint64_t *nl = (uint64_t *)realloc(*live_io, nc * sizeof *nl);
+                if (!nl) {
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(blob);
+                    return -1;
+                }
+                *live_io = nl;
+                *cap_io = nc;
+            }
+            (*live_io)[(*n_io)++] = ents[j].pba;
+        }
+    }
+    vol_ast_recipe_parsed_free(&ah, ents);
+    free(blob);
+    return 0;
+}
+
 /* WP78:  batch GC. A batch is live iff some live recipe has a zone==TEXT
  * entry naming its pba; unmarked registry rows are freed. */
 static int tz_gc(invfs_volume *v)
 {
     tz_reg reg;
     uint64_t *ids = NULL;
-    size_t cap = 4096, n_ids = 0, i, j;
+    size_t cap = 4096, n_ids = 0, i;
     uint64_t *live = NULL;
     size_t n_live = 0, cap_live = 0;
     int freed = 0;
@@ -1029,43 +1081,13 @@ static int tz_gc(invfs_volume *v)
     }
     for (i = 0; i < n_ids; i++) {
         invfs_inode in;
-        uint8_t *blob = NULL;
-        size_t blen = 0;
-        invfs_ast_hdr ah;
-        const invfs_ast_block_entry *ents = NULL;
-        size_t ne = 0;
         if (vol_inode_get(v, ids[i], &in) != 1) continue;
-        /* A symlink's blob is its target string, not an AST. What this
-         * loop collects is ents[j].pba for zone==TEXT entries, and a
-         * symlink has no entries at all -- it is a member id in
-         * `ids` (it got there through the batch registry, which does
-         * not discriminate by type), so "listed as a possible member"
-         * and "names a shared batch segment" are different questions.
-         * Stated with the predicate the read path dispatches on
-         * (src/core/volume.h) rather than left to the parse failing on a
-         * strlen-delimited target: this list feeds tz_gc's liveness
-         * test, and a fabricated pba admitted here would keep an
-         * unrelated batch segment alive -- or let a real one be freed
-         * while it is still referenced. */
+        /* A symlink's blob is its target string, not an AST. */
         if (invfs_inode_content_is_raw_blob(in.type)) continue;
-        if (vol_recipe_load(v, in.recipe_addr, &blob, &blen) != 0 || !blob) {
-            free(blob);
-            continue;
+        if (tz_collect_live_recipe(v, in.recipe_addr, 0, &live,
+                                   &n_live, &cap_live) != 0) {
+            free(ids); free(live); free(reg.ents); return -1;
         }
-        if (vol_ast_recipe_parse(blob, blen, &ah, &ents, &ne) == 0 && ents) {
-            for (j = 0; j < ne; j++) {
-                if (ents[j].zone != INVFS_ZONE_TEXT || !ents[j].pba) continue;
-                if (n_live == cap_live) {
-                    size_t nc = cap_live ? cap_live * 2 : 64;
-                    uint64_t *nl = (uint64_t *)realloc(live, nc * sizeof *nl);
-                    if (!nl) { vol_ast_recipe_parsed_free(&ah, ents); free(blob); free(ids); free(live); free(reg.ents); return -1; }
-                    live = nl; cap_live = nc;
-                }
-                live[n_live++] = ents[j].pba;
-            }
-        }
-        vol_ast_recipe_parsed_free(&ah, ents);
-        free(blob);
     }
     free(ids);
     if (n_live > 1)

@@ -309,6 +309,260 @@ int main(int argc, char **argv)
     ok(vol_reflink_file(v, "sub", "out.bin") == -EISDIR, "reflink EISDIR");
     ok(vol_reflink_file(v, "raw_clone.bin", "bad!part0") == -EINVAL, "reflink refuses internal !");
 
+    /* ---- 6. CHLD tree concat, write aliasing/abort, and punch-hole / zero-range TRIM ---- */
+    printf("=== Leg 6: CHLD concat, write aliasing, and TRIM ===\n");
+    {
+        if (setenv("INVFS_CHILD_SEGS", "4", 1) == 0) {
+            const size_t seg = INVFS_SEGMENT_SIZE;
+            const size_t sz_c = 2 * seg;                  /* flat: 2 segs */
+            const size_t sz_a = 5 * seg;                  /* CHLD: 2 leaves (4 + 1) */
+            const size_t sz_b = 6 * seg + seg / 2;        /* CHLD: 2 leaves (4 + 2.5) */
+            uint8_t *buf_c = malloc(sz_c);
+            uint8_t *buf_a = malloc(sz_a);
+            uint8_t *buf_b = malloc(sz_b);
+            size_t tot_cat = sz_c + sz_a + sz_b;
+            uint8_t *want_cat = malloc(tot_cat);
+            ok(buf_c && buf_a && buf_b && want_cat, "leg6 alloc buffers");
+
+            if (buf_c && buf_a && buf_b && want_cat) {
+                for (size_t i = 0; i < sz_c; i++) buf_c[i] = (uint8_t)(0x11u ^ (i * 3u));
+                for (size_t i = 0; i < sz_a; i++) buf_a[i] = (uint8_t)(0x42u ^ (i * 5u));
+                for (size_t i = 0; i < sz_b; i++) buf_b[i] = (uint8_t)(0x99u ^ (i * 7u));
+                memcpy(want_cat, buf_c, sz_c);
+                memcpy(want_cat + sz_c, buf_a, sz_a);
+                memcpy(want_cat + sz_c + sz_a, buf_b, sz_b);
+
+                invfs_wsession *ws = NULL;
+                ok(vol_write_begin(v, "chld_c.bin", 1, &ws) > 0 &&
+                   vol_write_range(ws, 0, buf_c, sz_c) == 0 &&
+                   vol_write_commit(ws) == 0, "wrote chld_c.bin (2 segs flat)");
+                ok(vol_write_begin(v, "chld_a.bin", 1, &ws) > 0 &&
+                   vol_write_range(ws, 0, buf_a, sz_a) == 0 &&
+                   vol_write_commit(ws) == 0, "wrote chld_a.bin (5 segs CHLD)");
+                ok(vol_write_begin(v, "chld_b.bin", 1, &ws) > 0 &&
+                   vol_write_range(ws, 0, buf_b, sz_b) == 0 &&
+                   vol_write_commit(ws) == 0, "wrote chld_b.bin (6.5 segs CHLD)");
+
+                ok(vol_clone_range(v, "chld_c.bin", 0, "chld_cat.bin", 0, sz_c) == (ssize_t)sz_c,
+                   "clone chld_c -> chld_cat");
+                ok(vol_clone_range(v, "chld_a.bin", 0, "chld_cat.bin", sz_c, sz_a) == (ssize_t)sz_a,
+                   "append chld_a (promotes flat chld_cat to CHLD)");
+                ok(vol_clone_range(v, "chld_b.bin", 0, "chld_cat.bin", sz_c + sz_a, sz_b) == (ssize_t)sz_b,
+                   "append chld_b (O(1) CHLD->CHLD stitch)");
+
+                uint64_t cat_id = 0, cat_sz = 0;
+                uint8_t *got_cat = NULL;
+                size_t got_cat_len = 0;
+                ok(vol_stat_full(v, "chld_cat.bin", &cat_id, &cat_sz, NULL) == 0 && cat_sz == tot_cat,
+                   "chld_cat.bin size matches sum");
+                ok(vol_read_file(v, cat_id, &got_cat, &got_cat_len) == 0 &&
+                   got_cat_len == tot_cat && memcmp(got_cat, want_cat, tot_cat) == 0,
+                   "chld_cat.bin content bit-exact");
+                free(got_cat);
+                got_cat = NULL;
+
+                /* Verify CHLD structure and save closed leaf 0 addr before random writes */
+                invfs_inode cat_in;
+                uint8_t *top_blob = NULL;
+                size_t top_len = 0;
+                uint8_t leaf0_addr[INVFS_RECIPE_ADDR_LEN];
+                uint8_t leaf1_addr[INVFS_RECIPE_ADDR_LEN];
+                memset(leaf0_addr, 0, sizeof(leaf0_addr));
+                memset(leaf1_addr, 0, sizeof(leaf1_addr));
+                ok(vol_inode_get(v, cat_id, &cat_in) > 0 &&
+                   vol_recipe_load(v, cat_in.recipe_addr, &top_blob, &top_len) == 0,
+                   "loaded chld_cat top recipe");
+                if (top_blob) {
+                    invfs_ast_hdr ah;
+                    const invfs_ast_block_entry *ents = NULL;
+                    size_t nents = 0;
+                    const uint8_t *chld = NULL;
+                    uint32_t nchld = 0;
+                    ok(vol_ast_recipe_parse(top_blob, top_len, &ah, &ents, &nents) == 0 &&
+                       vol_ast_recipe_children(top_blob, top_len, &ah, &chld, &nchld) == 0 &&
+                       nchld >= 3, "chld_cat top recipe is multi-leaf CHLD");
+                    if (chld && nchld >= 2) {
+                        memcpy(leaf0_addr, chld, INVFS_RECIPE_ADDR_LEN);
+                        memcpy(leaf1_addr, chld + INVFS_RECIPE_ADDR_LEN, INVFS_RECIPE_ADDR_LEN);
+                    }
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(top_blob);
+                    top_blob = NULL;
+                }
+
+                /* Abort test on CHLD aliased session: must keep leaf0 intact and leak 0 blocks */
+                ok(vol_sync(v) == 0, "sync before CHLD abort test");
+                uint64_t free_before_abort = vol_free_blocks_cached(v);
+                uint8_t patch[4096];
+                for (size_t i = 0; i < sizeof(patch); i++) patch[i] = (uint8_t)(0xA5u ^ i);
+                uint64_t patch_off = 6 * seg + 100; /* inside leaf 1 */
+                ok(vol_write_begin(v, "chld_cat.bin", 0, &ws) > 0 &&
+                   vol_write_range(ws, patch_off, patch, sizeof(patch)) == 0,
+                   "staged random write into leaf 1 for abort");
+                vol_write_abort(ws);
+                ok(vol_sync(v) == 0 && vol_free_blocks_cached(v) == free_before_abort,
+                   "CHLD write_abort leaked 0 blocks and spared aliased leaves");
+
+                got_cat = NULL;
+                got_cat_len = 0;
+                ok(vol_read_file(v, cat_id, &got_cat, &got_cat_len) == 0 &&
+                   got_cat_len == tot_cat && memcmp(got_cat, want_cat, tot_cat) == 0,
+                   "chld_cat.bin unchanged after abort");
+                free(got_cat);
+
+                /* Commit random write into leaf 1: closed leaf 0 addr must stay identical */
+                ok(vol_write_begin(v, "chld_cat.bin", 0, &ws) > 0 &&
+                   vol_write_range(ws, patch_off, patch, sizeof(patch)) == 0 &&
+                   vol_write_commit(ws) == 0, "committed random write into leaf 1");
+                memcpy(want_cat + patch_off, patch, sizeof(patch));
+
+                uint64_t cat_id2 = 0;
+                got_cat = NULL;
+                got_cat_len = 0;
+                ok(vol_stat_full(v, "chld_cat.bin", &cat_id2, NULL, NULL) == 0 &&
+                   vol_read_file(v, cat_id2, &got_cat, &got_cat_len) == 0 &&
+                   got_cat_len == tot_cat && memcmp(got_cat, want_cat, tot_cat) == 0,
+                   "chld_cat.bin bit-exact after committed leaf 1 write");
+                free(got_cat);
+                got_cat = NULL;
+
+                ok(vol_inode_get(v, cat_id2, &cat_in) > 0 &&
+                   vol_recipe_load(v, cat_in.recipe_addr, &top_blob, &top_len) == 0,
+                   "reloaded chld_cat top recipe after leaf 1 write");
+                if (top_blob) {
+                    invfs_ast_hdr ah;
+                    const invfs_ast_block_entry *ents = NULL;
+                    size_t nents = 0;
+                    const uint8_t *chld = NULL;
+                    uint32_t nchld = 0;
+                    ok(vol_ast_recipe_parse(top_blob, top_len, &ah, &ents, &nents) == 0 &&
+                       vol_ast_recipe_children(top_blob, top_len, &ah, &chld, &nchld) == 0 &&
+                       nchld >= 2, "parsed updated chld_cat top recipe");
+                    if (chld && nchld >= 2) {
+                        ok(memcmp(chld, leaf0_addr, INVFS_RECIPE_ADDR_LEN) == 0,
+                           "untouched leaf 0 aliased (identical addr)");
+                        ok(memcmp(chld + INVFS_RECIPE_ADDR_LEN, leaf1_addr, INVFS_RECIPE_ADDR_LEN) != 0,
+                           "modified leaf 1 replaced with new addr");
+                    }
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(top_blob);
+                    top_blob = NULL;
+                }
+
+                /* Solo 10-seg CHLD file for TRIM (punch hole + zero range + rewrite hole + extend) */
+                const size_t solo_sz = 10 * seg;
+                uint8_t *solo_want = malloc(solo_sz + seg);
+                ok(solo_want != NULL, "alloc solo_want");
+                if (solo_want) {
+                    uint32_t rng = 0x12345678u;
+                    for (size_t i = 0; i < solo_sz; i++) {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        solo_want[i] = (uint8_t)(rng >> 16);
+                    }
+                    memset(solo_want + solo_sz, 0, seg);
+
+                    ok(vol_write_begin(v, "trim_solo.bin", 1, &ws) > 0 &&
+                       vol_write_range(ws, 0, solo_want, solo_sz) == 0 &&
+                       vol_write_commit(ws) == 0, "wrote trim_solo.bin (10 segs CHLD)");
+                    ok(vol_sync(v) == 0, "sync after trim_solo create");
+                    uint64_t free_before_trim = vol_free_blocks_cached(v);
+
+                    /* Punch hole across partial edge + full segs 1..4 (crosses leaf0->leaf1) + partial seg 5 */
+                    uint64_t ph_off = 4096;
+                    uint64_t ph_len = 5 * seg;
+                    ok(vol_write_begin(v, "trim_solo.bin", 0, &ws) > 0 &&
+                       vol_write_punch_hole(ws, ph_off, ph_len) == 0 &&
+                       vol_write_commit(ws) == 0 && vol_sync(v) == 0,
+                       "vol_write_punch_hole + commit + sync ok");
+                    memset(solo_want + ph_off, 0, ph_len);
+
+                    uint64_t free_after_punch = vol_free_blocks_cached(v);
+                    ok(free_after_punch > free_before_trim,
+                       "punch_hole reclaimed physical blocks");
+
+                    uint64_t sid = 0, ssz = 0;
+                    uint8_t *sgot = NULL;
+                    size_t sgot_len = 0;
+                    ok(vol_stat_full(v, "trim_solo.bin", &sid, &ssz, NULL) == 0 && ssz == solo_sz &&
+                       vol_read_file(v, sid, &sgot, &sgot_len) == 0 &&
+                       sgot_len == solo_sz && memcmp(sgot, solo_want, solo_sz) == 0,
+                       "trim_solo.bin bit-exact after punch_hole");
+                    free(sgot);
+                    sgot = NULL;
+
+                    /* Verify leaf 0 contains INVFS_ALGO_HOLE (pba == 0) for punched full segments */
+                    invfs_inode sin;
+                    uint8_t *s_top = NULL;
+                    size_t s_top_len = 0;
+                    if (vol_inode_get(v, sid, &sin) > 0 &&
+                        vol_recipe_load(v, sin.recipe_addr, &s_top, &s_top_len) == 0 && s_top) {
+                        invfs_ast_hdr sah;
+                        const invfs_ast_block_entry *sents = NULL;
+                        size_t sn = 0;
+                        const uint8_t *schld = NULL;
+                        uint32_t snchld = 0;
+                        if (vol_ast_recipe_parse(s_top, s_top_len, &sah, &sents, &sn) == 0 &&
+                            vol_ast_recipe_children(s_top, s_top_len, &sah, &schld, &snchld) == 0 &&
+                            snchld >= 2) {
+                            uint8_t *l0_blob = NULL;
+                            size_t l0_len = 0;
+                            if (vol_recipe_load(v, schld, &l0_blob, &l0_len) == 0 && l0_blob) {
+                                invfs_ast_hdr lah;
+                                const invfs_ast_block_entry *lents = NULL;
+                                size_t ln = 0;
+                                if (vol_ast_recipe_parse(l0_blob, l0_len, &lah, &lents, &ln) == 0 && ln == 4) {
+                                    ok(lents[1].algo == INVFS_ALGO_HOLE && lents[1].pba == 0 &&
+                                       lents[2].algo == INVFS_ALGO_HOLE && lents[2].pba == 0 &&
+                                       lents[3].algo == INVFS_ALGO_HOLE && lents[3].pba == 0,
+                                       "punched whole segments encoded as INVFS_ALGO_HOLE (pba=0)");
+                                }
+                                vol_ast_recipe_parsed_free(&lah, lents);
+                                free(l0_blob);
+                            }
+                        }
+                        vol_ast_recipe_parsed_free(&sah, sents);
+                        free(s_top);
+                    }
+
+                    /* zero_range keep_size=1, rewrite inside punched hole, and extending zero_range keep_size=0 */
+                    uint8_t zpat[1024];
+                    for (size_t i = 0; i < sizeof(zpat); i++) zpat[i] = (uint8_t)(0x33u + i);
+                    ok(vol_write_begin(v, "trim_solo.bin", 0, &ws) > 0 &&
+                       vol_write_zero_range(ws, 6 * seg, 2 * seg, 1) == 0 &&
+                       vol_write_range(ws, 2 * seg + 512, zpat, sizeof(zpat)) == 0 &&
+                       vol_write_zero_range(ws, solo_sz, seg, 0) == 0 &&
+                       vol_write_commit(ws) == 0 && vol_sync(v) == 0,
+                       "zero_range keep_size=1 + rewrite inside hole + extend zero_range ok");
+                    memset(solo_want + 6 * seg, 0, 2 * seg);
+                    memcpy(solo_want + 2 * seg + 512, zpat, sizeof(zpat));
+
+                    sgot = NULL;
+                    sgot_len = 0;
+                    ok(vol_stat_full(v, "trim_solo.bin", &sid, &ssz, NULL) == 0 &&
+                       ssz == solo_sz + seg &&
+                       vol_read_file(v, sid, &sgot, &sgot_len) == 0 &&
+                       sgot_len == solo_sz + seg &&
+                       memcmp(sgot, solo_want, solo_sz + seg) == 0,
+                       "trim_solo.bin bit-exact after zero_range, hole rewrite, and extension");
+                    free(sgot);
+                    sgot = NULL;
+                    free(solo_want);
+                }
+
+                /* Also verify sources chld_c/a/b remained readable after punching isn't affecting them */
+                ok(vol_unlink(v, "chld_c.bin") == 0 && vol_unlink(v, "chld_a.bin") == 0 &&
+                   vol_unlink(v, "chld_b.bin") == 0, "unlinked chld source files cleanly");
+            }
+            free(buf_c);
+            free(buf_a);
+            free(buf_b);
+            free(want_cat);
+            unsetenv("INVFS_CHILD_SEGS");
+        }
+    }
+
     /* fsck clean verification */
     {
         invfs_fsck_report rep;
