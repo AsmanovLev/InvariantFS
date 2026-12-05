@@ -30,8 +30,8 @@ S="${WORKDIR}"
 
 # Additional release digest checked before unpacking. The pin helper and
 # release-sums target calculate BLAKE2b-256 independently of SHA256SUMS.
-BLAKE2B_256="8f4a88f8875e93fd952ecdf0b0035d154183129054bfe08729f36e106ec134e5"
-SIZE="3078874"
+BLAKE2B_256="dae25111ce3e1981ed47dd63ae03a66ec53b932f7ef3e64ac67a57d0558bd89c"
+SIZE="3093993"
 
 DESCRIPTION="Semantic content-addressed filesystem with a bit-exactness invariant"
 HOMEPAGE="https://github.com/AsmanovLev/InvariantFS"
