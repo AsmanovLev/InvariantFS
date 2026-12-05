@@ -26,13 +26,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* One file to carry across a migration. The bytes are already in RAM (the
- * caller holds the buffer it just wrote), so a migration is a re-write, not
- * a re-read. */
+/* An existing file inside the job directory, copied in bounded windows. */
 typedef struct {
     const char *name;
-    const uint8_t *data;
-    size_t len;
+    uint64_t len;
 } scratch_file;
 
 /* Bytes this root can still be given, for a job that needs `need`.
@@ -67,8 +64,9 @@ int tool_tmpdir(char *dir, size_t cap, uint64_t need);
  * containerpack member total is only known once `enumerate` has run). If
  * the directory chosen by tool_tmpdir() can no longer hold the job, the
  * scratch MIGRATES to the first eligible root, `files` are re-written
- * there, the old directory is removed, and `dir` is rewritten -- the caller
- * must rebuild its path buffers afterwards.
+ * there, the old directory is removed, and `dir` is rewritten. The caller
+ * must rebuild its path buffers afterwards. `need` counts only bytes still
+ * to write. A new root is also charged for all the carried files.
  * 0 = fine where it is or moved, -1 = refused with the numbers. */
 int tool_scratch_grow(char *dir, size_t cap, uint64_t need,
                       const scratch_file *files, int nfiles);

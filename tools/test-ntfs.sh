@@ -447,6 +447,12 @@ assert len(d) == 6291456 and d == bytes(6291456), 'pin not all zeros'
 done < "$WORK/members"
 echo "  all members extract bit-exact (sparse holes = zeros)"
 
+mkdir "$WORK/batch"
+$NTFS extract_batch "$WORK/fs.ntfs" "$WORK/table" "$WORK/batch"
+diff -qr "$WORK/mbr" "$WORK/batch"
+echo "  batch extraction matches individual extraction"
+
+
 echo "== hand self-test: strip -> rebuild -> cmp =="
 $NTFS strip "$WORK/fs.ntfs" "$WORK/recipe"
 echo "  recipe: $(stat -c%s "$WORK/recipe") bytes (image: $(stat -c%s "$WORK/fs.ntfs"))"
@@ -454,7 +460,7 @@ $NTFS rebuild "$WORK/recipe" "$WORK/mbr" "$WORK/rebuilt.ntfs"
 cmp -s "$WORK/fs.ntfs" "$WORK/rebuilt.ntfs" || { echo "FAIL: rebuild not bit-exact"; exit 1; }
 echo "  rebuild bit-exact"
 
-echo "== hand self-test: map (MRMP) validation =="
+echo "== hand self-test: map validation =="
 $NTFS map "$WORK/fs.ntfs" "$WORK/map"
 python3 - "$WORK" <<'PY'
 import struct, sys
@@ -462,9 +468,10 @@ w = sys.argv[1]
 img = open(w + "/fs.ntfs", "rb").read()
 mapb = open(w + "/map", "rb").read()
 recipe = open(w + "/recipe", "rb").read()
-assert mapb[:4] == b"MRMP"
+assert mapb[:4] in (b"MRMP", b"MRK2")
+base, stride = (8, 29) if mapb[:4] == b"MRMP" else (12, 40)
 n, = struct.unpack_from("<I", mapb, 4)
-assert len(mapb) == 8 + n * 29, "map blob size"
+assert len(mapb) == base + n * stride, "map blob size"
 pos = 0
 members = {}
 frag_runs = 0
@@ -473,13 +480,16 @@ r2m = m2r = m2m = None
 prev = None
 ents = []
 for i in range(n):
-    off, ln, kind, idx, so = struct.unpack_from("<QQBIQ", mapb, 8 + i*29)
+    off, ln, kind, idx, so = struct.unpack_from("<QQBIQ", mapb, base + i*stride)
     ents.append((off, ln, kind, idx, so))
     assert off == pos and ln > 0, "partition broken at %d" % i
     if kind == 0:
         assert idx == 0 and so + ln <= len(recipe)
         assert recipe[so:so+ln] == img[off:off+ln], "recipe range %d lies" % i
+    elif kind == 3:
+        assert idx == 0 and so == 0 and not any(img[off:off+ln]), "invalid ZERO range"
     else:
+        assert kind == 1
         members.setdefault(idx, 0)
         members[idx] += ln
         mbr = open(w + "/mbr/%d" % idx, "rb").read()
@@ -519,13 +529,13 @@ ml = min(65536, e[1] - (mo - e[0]))
 out.append(emit("MIDM", mo, ml))
 # recipe->member boundary: first RECIPE followed by MEMBER
 for i in range(n - 1):
-    if ents[i][2] == 0 and ents[i+1][2] == 1:
+    if ents[i][2] in (0, 3) and ents[i+1][2] == 1:
         b = ents[i+1][0]
         out.append(emit("R2M", b - 32, 64))
         break
 # member->recipe boundary
 for i in range(n - 1):
-    if ents[i][2] == 1 and ents[i+1][2] == 0:
+    if ents[i][2] == 1 and ents[i+1][2] in (0, 3):
         b = ents[i+1][0]
         out.append(emit("M2R", b - 32, 64))
         break

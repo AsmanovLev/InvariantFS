@@ -15,6 +15,7 @@
 #include "ivpack_loader.h"
 #include "../include/ivpack_impl.h"   /* IVPACK_RC_DECLINE_SOLID */
 #include "../codecs/deflate_repro.h"
+#include "../include/ivpack_lznt1.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #ifndef _WIN32
@@ -870,10 +871,8 @@ int invfs_codec_pack_cmd(const invfs_codec *c, int cmd,
      * dir (enumerate/strip/map/batch: the scratch root or member dir;
      * extract: the member dir; rebuild: the scratch root holding the recipe
      * + members) and reads the container (or, for rebuild, the recipe) RO.
-     * WP140's batch reads the member TABLE too, and it lives in the same
-     * scratch root the child is already granted RW, so no new path is
-     * opened -- the caller passes {out} with a trailing '/' so this still
-     * resolves to the member dir and not its parent. */
+     * The batch table slice lives inside the member directory. The caller
+     * passes {out} with a trailing '/' so the grant covers that directory. */
     sb.pack_dir = hd;
     sb.ro_path = in ? in : recipe;
     sb.rw_dir = sb_dirname(rwbuf, sizeof rwbuf, out);
@@ -2291,6 +2290,10 @@ out:
 #define CPACK_MAP_MAGIC2  "MRM2"
 #define CPACK_MAP_MAGIC1K "MRK1"
 #define CPACK_MAP_MAGIC2K "MRK2"
+#define CPACK_MAP_MAGIC1R "MRS1"
+#define CPACK_MAP_MAGIC2R "MRS2"
+#define CPACK_MAP_MAGIC2L "MRL2"
+#define CPACK_MAP_MAGIC2LR "MRT2"
 /* The lowest kind number a map must DECLARE in its magic. Everything below
  * this is baseline: a reader that knows no other magic parses the map. */
 #define CPACK_MAP_KIND_DECLARED_MIN 3
@@ -2321,7 +2324,12 @@ out:
  * this exist), but it is a LEGACY read path: a map with kind-4 entries needs
  * nothing else to locate a member, and new writes never emit the list. */
 #define CPACK_MAP_KIND_BLOB  4
-#define CPACK_MAP_KIND_MAX   CPACK_MAP_KIND_BLOB
+/* Kind 6 points into the ranged recipe sibling at a 64-bit offset. */
+#define CPACK_MAP_KIND_LZNT1 5
+#define CPACK_MAP_KIND_RECIPE_FILE 6
+#define CPACK_RECIPE_SUFFIX "!mbrrecipe"
+#define CPACK_RECIPE_INLINE_MAX (64u << 20)
+static const uint8_t cpack_recipe_file_marker[] = "CPACK_RECIPE_FILE";
 #define CPACK_MAP_MAX_ENTS (4 * CPACK_MAX_MEMBERS + 4)  /* a member split
 
                                  * into recipe/member runs bounds entries;
@@ -2352,6 +2360,27 @@ typedef struct {
 } cpack_map_ent;
 
 
+static int cpack_map_is_ranged(const uint8_t *map)
+{
+    return !memcmp(map, CPACK_MAP_MAGIC1R, 4) ||
+           !memcmp(map, CPACK_MAP_MAGIC2R, 4) ||
+           !memcmp(map, CPACK_MAP_MAGIC2LR, 4);
+}
+
+static int cpack_map_has_lznt1(const uint8_t *map)
+{
+    return !memcmp(map, CPACK_MAP_MAGIC2L, 4) ||
+           !memcmp(map, CPACK_MAP_MAGIC2LR, 4);
+}
+
+static int cpack_map_is_v2(const uint8_t *map)
+{
+    return memcmp(map, CPACK_MAP_MAGIC2, 4) == 0 ||
+           memcmp(map, CPACK_MAP_MAGIC2K, 4) == 0 ||
+           memcmp(map, CPACK_MAP_MAGIC2R, 4) == 0 ||
+           cpack_map_has_lznt1(map);
+}
+
 /* Parse a map blob (pack output at sweep time, disk data at read time --
  * validated identically). Strict: the blob is exactly the header plus
  * count entries. Returns 0 on success.
@@ -2375,7 +2404,7 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
     cpack_map_ent *ents;
     uint32_t count, i;
     size_t ent_wire, base;
-    int v2, declared = 0;
+    int v2, declared, ranged, recipe_kind = -1;
 
     *out = NULL;
     *n_out = 0;
@@ -2385,28 +2414,22 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
         if (why) *why = "the map blob is shorter than a header";
         return -1;
     }
-    if (memcmp(blob, CPACK_MAP_MAGIC2, 4) == 0 ||
-        memcmp(blob, CPACK_MAP_MAGIC2K, 4) == 0) {
+    ranged = cpack_map_is_ranged(blob);
+    declared = ranged || cpack_map_has_lznt1(blob) ||
+               !memcmp(blob, CPACK_MAP_MAGIC1K, 4) ||
+               !memcmp(blob, CPACK_MAP_MAGIC2K, 4);
+    if (cpack_map_is_v2(blob)) {
         v2 = 1;
-        declared = !memcmp(blob, CPACK_MAP_MAGIC2K, 4);
         ent_wire = CPACK_MAP_ENT_WIRE2;
         base = 12;
     } else if (memcmp(blob, CPACK_MAP_MAGIC1, 4) == 0 ||
-               memcmp(blob, CPACK_MAP_MAGIC1K, 4) == 0) {
+               memcmp(blob, CPACK_MAP_MAGIC1K, 4) == 0 || ranged) {
         v2 = 0;
-        declared = !memcmp(blob, CPACK_MAP_MAGIC1K, 4);
         ent_wire = CPACK_MAP_ENT_WIRE;
         base = 8;
     } else {
-        /* A magic this build does not know is the CASE THE DECLARATION
-         * EXISTS FOR: refuse at byte 0, name the four magics this build can
-         * read and what they mean, so the operator can tell "newer core"
-         * from "corrupt blob" without a hexdump. */
-        if (why) *why = "the map does not start with a magic this build knows "
-                        "(MRMP/MRM2 = map kinds 0..2, MRK1/MRK2 = map kinds "
-                        "0..4) -- it was written by a newer core, or this "
-                        "blob is not a map; read the volume with the build "
-                        "that wrote it";
+        if (why) *why = "unknown map magic; this build reads MRMP/MRM2, "
+                        "MRK1/MRK2, MRS1/MRS2 and MRL2/MRT2";
         return -1;
     }
     memcpy(&count, blob + 4, 4);   /* LE by the host convention (invarifs.h) */
@@ -2451,7 +2474,8 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
          * so it needs nothing a v2 header would carry. An older core that
          * predates it refuses the map and abandons the decomposition, which is
          * the safe direction -- it never reads zeros as if they were bytes. */
-        if (ents[i].kind > CPACK_MAP_KIND_MAX) {
+        if (ents[i].kind > CPACK_MAP_KIND_RECIPE_FILE ||
+            (ents[i].kind == CPACK_MAP_KIND_LZNT1 && !cpack_map_has_lznt1(blob))) {
             /* The one refusal a reader can hit on a map that is PERFECTLY
              * VALID for a newer build, so it is worth its own sentence: the
              * map is FS-owned (the wire format lives in this file, not in the
@@ -2466,16 +2490,29 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
              * it, so the same answer but a different provenance. */
             if (why) *why = declared
                 ? "the map DECLARES map kinds this build does not know "
-                  "(MRK1/MRK2 = a reader that knows kinds 0..4: 3 = zeros, "
-                  "4 = the bytes live in <name>!mbrblob); it was written by "
+                  "(MRK1/MRK2 with kinds 3 = zeros, "
+                  "4 = member blob, 6 = ranged recipe); it was written by "
                   "a newer core -- upgrade, or read the volume with the "
                   "build that wrote it"
                 : "an entry names a kind this build does not know, and the "
                   "map's magic does not declare it (a map written by a newer "
-                  "core; this one knows kinds 0..4 -- upgrade, or read the "
+                  "core; this one knows kinds 0..6 -- upgrade, or read the "
                   "volume with the build that wrote it)";
             free(ents);
             return -1;
+        }
+        if (ents[i].kind == CPACK_MAP_KIND_RECIPE ||
+            ents[i].kind == CPACK_MAP_KIND_RECIPE_FILE) {
+            /* Early ranged writers used MRK. Accept those volumes, but
+             * only emit the explicit ranged magic on new writes. */
+            if ((recipe_kind >= 0 && recipe_kind != ents[i].kind) ||
+                (ranged && ents[i].kind != CPACK_MAP_KIND_RECIPE_FILE) ||
+                (!declared && ents[i].kind == CPACK_MAP_KIND_RECIPE_FILE)) {
+                if (why) *why = "recipe kind disagrees with the map layout";
+                free(ents);
+                return -1;
+            }
+            recipe_kind = ents[i].kind;
         }
     }
     *out = ents;
@@ -2483,6 +2520,32 @@ static int cpack_map_parse(const uint8_t *blob, size_t blob_len,
     return 0;
 }
 
+
+static int cpack_map_has_recipe_file(const cpack_map_ent *ents, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (ents[i].kind == CPACK_MAP_KIND_RECIPE_FILE) return 1;
+    return 0;
+}
+
+/* The pack supplies inline offsets. Only the engine changes their source. */
+static void cpack_map_use_recipe_file(uint8_t *map, cpack_map_ent *ents,
+                                      size_t n)
+{
+    size_t i;
+    int v2 = cpack_map_is_v2(map);
+    size_t base = v2 ? 12 : 8;
+    size_t stride = v2 ? CPACK_MAP_ENT_WIRE2 : CPACK_MAP_ENT_WIRE;
+
+    for (i = 0; i < n; i++) {
+        if (ents[i].kind != CPACK_MAP_KIND_RECIPE) continue;
+        ents[i].kind = CPACK_MAP_KIND_RECIPE_FILE;
+        map[base + i * stride + 16] = CPACK_MAP_KIND_RECIPE_FILE;
+    }
+    memcpy(map, cpack_map_has_lznt1(map) ? CPACK_MAP_MAGIC2LR :
+                v2 ? CPACK_MAP_MAGIC2R : CPACK_MAP_MAGIC1R, 4);
+}
 
 static int cpack_member_idx_cmp(const void *a, const void *b)
 {
@@ -2582,8 +2645,7 @@ static size_t cpack_map_to_blob_layout(uint8_t *mapb, size_t map_len,
 
     if (!mapb || !e || !msort || !loff || map_len < 8) return 0;
     /* the wire geometry, from the magic (the parse has already accepted it) */
-    if (memcmp(mapb, CPACK_MAP_MAGIC2, 4) == 0 ||
-        memcmp(mapb, CPACK_MAP_MAGIC2K, 4) == 0) {
+    if (cpack_map_is_v2(mapb)) {
         base = 12; ent_wire = CPACK_MAP_ENT_WIRE2;
     } else {
         base = 8;  ent_wire = CPACK_MAP_ENT_WIRE;
@@ -2895,7 +2957,8 @@ static int cpack_map_validate(const cpack_map_ent *e, size_t n,
             /* nothing is stored and nothing is named: the bytes are zeros */
             if (e[i].idx != 0) MV_FAIL("a zero entry names a member");
             if (e[i].src_off != 0) MV_FAIL("a zero entry points into the recipe");
-        } else if (e[i].kind == 0) {         /* RECIPE */
+        } else if (e[i].kind == CPACK_MAP_KIND_RECIPE ||
+                   e[i].kind == CPACK_MAP_KIND_RECIPE_FILE) {
             if (e[i].idx != 0) MV_FAIL("a recipe entry names a member");
             if (e[i].src_off > recipe_len ||
                 e[i].len > recipe_len - e[i].src_off)
@@ -2934,7 +2997,17 @@ static int cpack_map_validate(const cpack_map_ent *e, size_t n,
             const cpack_member *mm = cpack_member_find(mem_sorted, nmem,
                                                        e[i].idx);
             if (!mm) MV_FAIL("an entry names a member that does not exist");
-            if (e[i].kind == CPACK_MAP_KIND_REPRO) {
+            if (e[i].kind == CPACK_MAP_KIND_LZNT1) {
+                uint32_t skip = e[i].level | ((uint32_t)e[i].mem_level << 8);
+                size_t mp = (size_t)(mm - mem_sorted);
+                if (e[i].engine != 0 || e[i].strategy || e[i].window_bits ||
+                    !e[i].raw_len || e[i].raw_len > INVFS_LZNT1_UNIT ||
+                    e[i].src_off > mm->usize ||
+                    e[i].raw_len > mm->usize - e[i].src_off ||
+                    e[i].len > INVFS_LZNT1_BOUND - skip || seen[mp] == 2)
+                    MV_FAIL("invalid LZNT1 source range or parameters");
+                seen[mp] = 1;
+            } else if (e[i].kind == CPACK_MAP_KIND_REPRO) {
                 /* the raw cluster must exist; the encoded length can only be
                  * proven at read time, and a mismatch is a loud -1 there */
                 if (!e[i].raw_len)
@@ -3334,7 +3407,8 @@ static void cpack_repro_stats(const cpack_map_ent *e, size_t n,
 {
     size_t i;
     for (i = 0; i < n; i++) {
-        if (e[i].kind != CPACK_MAP_KIND_REPRO) continue;
+        if (e[i].kind != CPACK_MAP_KIND_REPRO &&
+            e[i].kind != CPACK_MAP_KIND_LZNT1) continue;
         if (e[i].raw_len > p->repro_max) p->repro_max = e[i].raw_len;
         p->repro_bytes += e[i].raw_len;
     }
@@ -3507,6 +3581,10 @@ have_source:
 }
 
 
+static int cpack_container_read(invfs_volume *v, const uint8_t *full,
+                                uint64_t ref_ino, uint64_t off,
+                                uint8_t *dst, size_t len);
+
 /* Serve [off, off+len) of the original container from a validated map:
  * RECIPE ranges copy from the recipe blob, MEMBER ranges read the member
  * sibling. The map must cover the whole request (a validated map partitions
@@ -3516,8 +3594,9 @@ static int cpack_map_serve(invfs_volume *v, const char *name,
                            const cpack_map_ent *e, size_t n,
                            const cpack_member *mem, size_t nmem,
                            const uint64_t *moff, uint64_t blob_ino,
-                           const uint8_t *recipe, size_t recipe_len,
-                           uint64_t off, uint8_t *dst, size_t len)
+                           const uint8_t *recipe, uint64_t recipe_len,
+                           uint64_t recipe_file, uint64_t off,
+                           uint8_t *dst, size_t len)
 {
     size_t lo = 0, hi = n, done = 0;
 
@@ -3541,12 +3620,28 @@ static int cpack_map_serve(invfs_volume *v, const char *name,
             /* The pack proved these bytes were zero and stored nothing for
              * them. Zero is the whole content: no read, no re-encode. */
             memset(dst + done, 0, take);
-        } else if (en->kind == 0) {
-            if (en->src_off + rel + take > recipe_len) {
-                if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr, "[cpack] serve %s: recipe entry past the blob (src_off=%llu rel=%llu take=%zu recipe_len=%zu)\n", name, (unsigned long long)en->src_off, (unsigned long long)rel, take, recipe_len);
-                return -1;
+        } else if (en->kind == CPACK_MAP_KIND_RECIPE ||
+                   en->kind == CPACK_MAP_KIND_RECIPE_FILE) {
+            uint64_t src = en->src_off + rel;
+            if (src > recipe_len || take > recipe_len - src) return -1;
+            if (en->kind == CPACK_MAP_KIND_RECIPE_FILE) {
+                if (cpack_container_read(v, NULL, recipe_file, src,
+                                         dst + done, take) != 0) return -1;
+            } else {
+                if (!recipe) return -1;
+                memcpy(dst + done, recipe + (size_t)src, take);
             }
-            memcpy(dst + done, recipe + (size_t)(en->src_off + rel), take);
+        } else if (en->kind == CPACK_MAP_KIND_LZNT1) {
+            uint8_t raw[INVFS_LZNT1_UNIT], encoded[INVFS_LZNT1_BOUND];
+            size_t encoded_len;
+            uint64_t pos = (en->level | ((uint32_t)en->mem_level << 8)) + rel;
+            if (cpack_member_read(v, name, mem, nmem, moff, blob_ino,
+                                  UINT64_MAX, en->idx, en->src_off,
+                                  raw, en->raw_len) != 0)
+                return -1;
+            encoded_len = invfs_lznt1_encode(raw, en->raw_len, encoded, sizeof encoded);
+            if (pos > encoded_len || take > encoded_len - pos) return -1;
+            memcpy(dst + done, encoded + (size_t)pos, take);
         } else if (en->kind == CPACK_MAP_KIND_REPRO) {
             /* kind 2: the bytes are not stored anywhere -- re-encode the raw
              * cluster from the member and serve the slice of the result. A
@@ -3644,7 +3739,8 @@ struct cpack_guard {
     const uint8_t *full;        /* container bytes in hand, or NULL          */
     uint64_t       ref_ino;     /* container inode to read when full == NULL */
     const uint8_t *recipe;      /* recipe bytes in hand, or NULL             */
-    size_t         recipe_len;
+    uint64_t       recipe_len;
+    uint64_t       recipe_file; /* committed ranged recipe sibling */
     uint64_t       recipe_ino;  /* committed recipe record when recipe==NULL */
 };
 
@@ -3654,10 +3750,8 @@ struct cpack_guard {
  * the container was never written out) it is the volume's ranged read of the
  * container inode -- the same read the pack's io->pread callback performs.
  *
- * This is NOT a member-payload reader: it never touches a member sibling or
- * the payload blob, which is what the funnel (cpack_member_read) owns. The
- * map-consolidation gate knows both categories; see
- * tools/test-cpack-map-consolidation.sh. */
+ * Mapped recipe files use the same ranged I/O. Member payloads go through
+ * cpack_member_read, which resolves the member layout first. */
 static int cpack_container_read(invfs_volume *v, const uint8_t *full,
                                 uint64_t ref_ino, uint64_t off,
                                 uint8_t *dst, size_t len)
@@ -3667,7 +3761,13 @@ static int cpack_container_read(invfs_volume *v, const uint8_t *full,
         return 0;
     }
     if (!ref_ino) return -1;
-    if (vol_read_range(v, ref_ino, off, len, dst) != (int)len) return -1;
+    while (len) {
+        size_t want = len > CPACK_GUARD_CHUNK ? CPACK_GUARD_CHUNK : len;
+        if (vol_read_range(v, ref_ino, off, want, dst) != (int)want) return -1;
+        off += want;
+        dst += want;
+        len -= want;
+    }
     return 0;
 }
 
@@ -3689,7 +3789,8 @@ static int cpack_map_guard(invfs_volume *v, const char *name,
                            const cpack_member *mem_sorted, size_t nmem)
 {
     uint8_t *recipe = NULL, *buf = NULL, *buf2 = NULL;
-    size_t recipe_len = 0, gi;
+    uint64_t recipe_len = g->recipe_len;
+    size_t inline_len = 0, gi;
     int rc = -1;
     /* packed layout: the guard must read the member ranges from where they
      * REALLY live, which is the point of reading through the real path */
@@ -3717,10 +3818,12 @@ static int cpack_map_guard(invfs_volume *v, const char *name,
     }
     if (g->recipe) {
         recipe = (uint8_t *)g->recipe;      /* borrowed, not owned */
-        recipe_len = g->recipe_len;
-    } else if (cpack_recipe_seg(v, g->recipe_ino, &recipe, &recipe_len) != 0) {
-        if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] guard: recipe seg read failed (ino=%llu)\n", (unsigned long long)g->recipe_ino);
-        goto out;
+    } else if (!g->recipe_file) {
+        if (cpack_recipe_seg(v, g->recipe_ino, &recipe, &inline_len) != 0) {
+            if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] guard: recipe seg read failed (ino=%llu)\n", (unsigned long long)g->recipe_ino);
+            goto out;
+        }
+        recipe_len = inline_len;
     }
     buf = (uint8_t *)malloc(CPACK_GUARD_CHUNK);
     buf2 = (uint8_t *)malloc(CPACK_GUARD_CHUNK);
@@ -3733,7 +3836,7 @@ static int cpack_map_guard(invfs_volume *v, const char *name,
                                    ? CPACK_GUARD_CHUNK : left);
             if (cpack_map_serve(v, name, ents, n_ents, mem_sorted, nmem,
                                 moff, blob_ino,
-                                recipe, recipe_len,
+                                recipe, recipe_len, g->recipe_file,
                                 ents[gi].orig_off + done, buf, clen) != 0) {
                 if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] guard: serve failed ent=%zu off=%llu\n", gi, (unsigned long long)(ents[gi].orig_off + done));
                 goto out;
@@ -3784,7 +3887,8 @@ struct cpack_map_cache {
     uint64_t *moff;              /* packed layout: blob offsets, parallel to mem */
     uint64_t blob_ino;           /* 0 = per-inode layout (INVFS_CPACK_BLOB=0) */
     uint8_t *recipe;             /* the recipe blob (segment, CRC-checked) */
-    size_t   recipe_len;
+    uint64_t recipe_len;
+    uint64_t recipe_file;
     uint32_t decomp_gen;         /* the pack generation that built it (v2) */
     size_t   refs;               /* 1 while published in v->maps, +1 per reader */
 };
@@ -3872,7 +3976,7 @@ size_t cpack_map_cache_mem_bytes(invfs_volume *v)
         if (m->name) bytes += strlen(m->name) + 1;
         bytes += m->n_ents * sizeof(*m->ents);
         bytes += m->nmem * (sizeof(*m->mem) + (m->moff ? sizeof(*m->moff) : 0));
-        bytes += m->recipe_len;
+        if (m->recipe) bytes += (size_t)m->recipe_len;
     }
     pthread_mutex_unlock(&v->cpacks_mu);
     return bytes;
@@ -3953,7 +4057,8 @@ static int cpack_map_get(invfs_volume *v, const char *name, uint64_t ino,
 {
     char tn[288], mn[288];
     uint8_t *table = NULL, *mapb = NULL, *recipe = NULL;
-    size_t table_len = 0, map_len = 0, recipe_len = 0;
+    size_t table_len = 0, map_len = 0;
+    uint64_t recipe_len, recipe_file = 0;
     cpack_member *mem = NULL;
     cpack_map_ent *ents = NULL;
     uint64_t *moff = NULL, blob_ino = 0, blob_size = 0;
@@ -4015,9 +4120,22 @@ static int cpack_map_get(invfs_volume *v, const char *name, uint64_t ino,
         goto fail;
     }
     qsort(mem, nmem, sizeof *mem, cpack_member_idx_cmp);
-    if (cpack_recipe_seg(v, ino, &recipe, &recipe_len) != 0) {
-        if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr, "[cpack] map_get %s: recipe seg read failed (ino=%llu)\n", name, (unsigned long long)ino);
-        goto fail;
+    if (cpack_map_is_ranged(mapb) || cpack_map_has_recipe_file(ents, nents)) {
+        char rn[288];
+        snprintf(rn, sizeof rn, "%s%s", name, CPACK_RECIPE_SUFFIX);
+        if (vol_stat_full(v, rn, &recipe_file, &recipe_len, NULL) != 0 ||
+            !recipe_file) {
+            if (getenv("INVFS_DEBUG_PACKS"))
+                fprintf(stderr, "[cpack] map_get %s: ranged recipe missing\n", name);
+            goto fail;
+        }
+    } else {
+        size_t inline_len = 0;
+        if (cpack_recipe_seg(v, ino, &recipe, &inline_len) != 0) {
+            if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr, "[cpack] map_get %s: recipe seg read failed (ino=%llu)\n", name, (unsigned long long)ino);
+            goto fail;
+        }
+        recipe_len = inline_len;
     }
     /* The payload sibling, its SIZE and (legacy) its leaf list, BEFORE the
      * validator. Both of the things this changes are load-bearing:
@@ -4057,10 +4175,11 @@ static int cpack_map_get(invfs_volume *v, const char *name, uint64_t ino,
                                (uint64_t)recipe_len, mem, nmem, blob_size,
                                &why);
             fprintf(stderr, "[cpack] map_get %s: map does not validate: %s"
-                    " (container_size=%llu recipe_len=%zu n_ents=%zu nmem=%zu "
+                    " (container_size=%llu recipe_len=%llu n_ents=%zu nmem=%zu "
                     "blob_ino=%llu blob_size=%llu)\n",
                     name, why ? why : "(no reason)",
-                    (unsigned long long)container_size, recipe_len, nents, nmem,
+                    (unsigned long long)container_size,
+                    (unsigned long long)recipe_len, nents, nmem,
                     (unsigned long long)blob_ino,
                     (unsigned long long)blob_size);
             (void)wb; }
@@ -4105,6 +4224,7 @@ static int cpack_map_get(invfs_volume *v, const char *name, uint64_t ino,
     e->blob_ino = blob_ino;
     e->recipe = recipe;
     e->recipe_len = recipe_len;
+    e->recipe_file = recipe_file;
     e->decomp_gen = decomp_gen;
     e->refs = 2;                     /* the array's own, and the reader's */
     *out = *e;
@@ -4154,8 +4274,7 @@ uint32_t cpack_map_decomp_gen(invfs_volume *v, const char *name)
     if (!vol_find(v, mn)) return 0;
     if (vol_read_file(v, vol_find(v, mn), &mapb, &map_len) != 0 || !mapb)
         return 0;
-    if (map_len >= 12 && (memcmp(mapb, CPACK_MAP_MAGIC2, 4) == 0 ||
-                          memcmp(mapb, CPACK_MAP_MAGIC2K, 4) == 0))
+    if (map_len >= 12 && cpack_map_is_v2(mapb))
         memcpy(&gen, mapb + 8, 4);
     free(mapb);
     return gen;
@@ -4192,7 +4311,8 @@ int64_t cpack_map_read(invfs_volume *v, const char *name, uint64_t ino,
      * container read in the daemon and re-enter the read path under it. */
     rc = cpack_map_serve(v, name, m.ents, m.n_ents, m.mem, m.nmem,
                          m.moff, m.blob_ino,
-                         m.recipe, m.recipe_len, off, dst, len) == 0
+                         m.recipe, m.recipe_len, m.recipe_file,
+                         off, dst, len) == 0
        ? (int64_t)len : (int64_t)-1;
     cpack_map_release(v, owner);
     return rc;
@@ -4335,27 +4455,17 @@ static int cpack_blob_slice(invfs_wsession *ws, uint64_t dst_off, FILE *src,
  * whatever the member's size, and the bytes are identical -- the same read,
  * the same write, split into pieces. */
 
-/* Commit a member as its own inode without ever holding it whole.
+/* Commit a staged file as its own inode with the normal ranged writer.
  * 1 = ok, 0 = failed (and the caller aborts the container). */
-static int cpack_member_inode_stream(invfs_volume *v, const char *mn,
+static int cpack_store_scratch_file(invfs_volume *v, const char *mn,
                                      FILE *src, uint64_t len,
                                      uint8_t *win, size_t wcap)
 {
     invfs_wsession *ws = NULL;
-    uint64_t off = 0;
-
     if (!vol_create_file(v, mn, NULL, 0)) return 0;
     if (!vol_write_begin(v, mn, 1, &ws) || !ws) return 0;
-    while (off < len) {
-        size_t want = (len - off > wcap) ? wcap : (size_t)(len - off);
-        if (fread(win, 1, want, src) != want) { vol_write_abort(ws); return 0; }
-        if (vol_write_range(ws, off, win, want) != 0) {
-            vol_write_abort(ws);
-            return 0;
-        }
-        off += want;
-    }
-    if (vol_write_truncate(ws, len) != 0 || vol_write_commit(ws) != 0) {
+    if (cpack_blob_slice(ws, 0, src, len, win, wcap) != 0 ||
+        vol_write_truncate(ws, len) != 0 || vol_write_commit(ws) != 0) {
         vol_write_abort(ws);
         return 0;
     }
@@ -4387,31 +4497,37 @@ static uint64_t cpack_batch_max_bytes(void)
  * written -- which the caller treats as a lane failure like any other. */
 static int cpack_batch_run(const invfs_codec *pc, const uint8_t *table,
                            size_t table_len, size_t lo, size_t hi,
-                           const char *pin, const char *ptable,
-                           const char *pmslash)
+                           const char *pin, const char *pmslash)
 {
-    char slice[160];
+    char slice[288];
     FILE *f;
     size_t pos = 0, row = 0;
+    int fd, rc = -1;
 
-    snprintf(slice, sizeof slice, "%s.batch", ptable);
-    f = fopen(slice, "wb");
-    if (!f) return -1;
+    snprintf(slice, sizeof slice, "%s.batch-XXXXXX", pmslash);
+    fd = mkstemp(slice);
+    if (fd < 0) return -1;
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(slice);
+        return -1;
+    }
     while (pos < table_len && row < hi) {
         const uint8_t *nl = (const uint8_t *)memchr(table + pos, '\n',
                                                     table_len - pos);
         size_t len = nl ? (size_t)(nl - (table + pos)) + 1
                         : table_len - pos;
-        if (row >= lo && fwrite(table + pos, 1, len, f) != len) {
-            fclose(f);
-            return -1;
-        }
+        if (row >= lo && fwrite(table + pos, 1, len, f) != len)
+            break;
         row++;
         pos += len;
     }
-    if (ferror(f) || fclose(f) != 0) return -1;
-    return invfs_codec_pack_cmd(pc, INVFS_PACK_CMD_EXTRACT_BATCH, pin, NULL,
-                                slice, NULL, pmslash);
+    if (fclose(f) == 0 && row == hi)
+        rc = invfs_codec_pack_cmd(pc, INVFS_PACK_CMD_EXTRACT_BATCH, pin, NULL,
+                                  slice, NULL, pmslash);
+    unlink(slice);
+    return rc;
 }
 
 
@@ -4587,6 +4703,18 @@ void cpack_solid_take(uint64_t *files, uint64_t *bytes)
     g_solid_bytes = 0;
 }
 
+static void cpack_scratch_paths(const char *dir, char pin[128],
+                                char table[128], char recipe[128],
+                                char out[128], char map[128], char members[192])
+{
+    snprintf(pin, 128, "%s/in", dir);
+    snprintf(table, 128, "%s/table", dir);
+    snprintf(recipe, 128, "%s/recipe", dir);
+    snprintf(out, 128, "%s/out", dir);
+    snprintf(map, 128, "%s/map", dir);
+    snprintf(members, 192, "%s/mbr", dir);
+}
+
 /* WP16a sweep attempt: decompose one RAW container through a container
  * codecpack. See the section header for the pipeline; the return
  * convention mirrors vol_pack_sweep (100+algo on commit, 1 = tools absent
@@ -4602,10 +4730,14 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
     size_t nmem = 0, i;
     int batch_calls = 0;
     uint64_t sum_usize = 0, ws;
-    char dir[64], pin[128], ptable[128], precipe[128], pout[128],
+    char dir[112], pin[128], ptable[128], precipe[128], pout[128],
          pmap[128], pmdir[192];
     uint8_t *table = NULL, *recipe = NULL, *outb = NULL;
-    size_t table_len = 0, recipe_len = 0, out_len = 0;
+    size_t table_len = 0, inline_recipe_len = 0, out_len = 0;
+    uint64_t recipe_len = 0;
+    int ranged_recipe = 0;
+    scratch_file carried[3];
+    int ncarried = 0;
     /* ABI v3 host I/O (ADR-015): when set, the container is never written to
      * scratch and every pack command that reads it gets `io` instead of a
      * path -- so the operand handed to the pack commands is NULL. */
@@ -4687,13 +4819,11 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
      * memory, so there is a phase 2 after the table is parsed.
      * Under host I/O there is no pin, so phase 1 has no fixed demand to
      * price: the members are the whole scratch cost and phase 2 prices them. */
-    if (tool_tmpdir(dir, sizeof dir, use_io ? 0 : (uint64_t)full_len) != 0) { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] tmpdir failed\n"); return 0; }
-    snprintf(pin, sizeof pin, "%s/in", dir);
-    snprintf(ptable, sizeof ptable, "%s/table", dir);
-    snprintf(precipe, sizeof precipe, "%s/recipe", dir);
-    snprintf(pout, sizeof pout, "%s/out", dir);
-    snprintf(pmap, sizeof pmap, "%s/map", dir);
-    snprintf(pmdir, sizeof pmdir, "%s/mbr", dir);
+    if (tool_tmpdir(dir, sizeof dir, use_io ? 0 : (uint64_t)full_len) != 0) {
+        if (use_io) cpack_hostio_end();
+        return 0;
+    }
+    cpack_scratch_paths(dir, pin, ptable, precipe, pout, pmap, pmdir);
     if (use_io) {
         /* no pin: there is no file for the pack to read, and no copy for the
          * guard to compare against -- both come from the container itself
@@ -4810,51 +4940,17 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
             { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] table parse failed: %s wrote a malformed or empty member table (nmem=%zu)\n", pc->name, nmem); goto out; }
     }
 
-    /* 1b. Phase 2 of the scratch decision. The pin is `full_len` and the
-     * extraction loop below writes EVERY member, so the scratch peak is
-     * `full_len + sum_usize` -- about twice the container, which is the
-     * number the first phase could not know. Re-price now, while the only
-     * thing in the scratch is the pin and the table (both already in RAM
-     * here, so a migration is a re-write and not a re-read). If the root
-     * picked in phase 1 cannot hold the whole job, the scratch moves to one
-     * that can; if nothing can, the lane refuses HERE, naming the demand,
-     * rather than discovering it one ENOSPC'd extract at a time. */
-    {
-        scratch_file carried[2];
-        uint64_t need;
-        int ncarried = 0;
-
-        /* Under host I/O the pin does not exist, so the demand is the member
-         * total alone and there is no "in" file to carry across a migration
-         * (tool_scratch_grow rewrites every carried file into the new root,
-         * and a zero-length one would just be debris). */
-        if (!use_io) {
-            carried[ncarried].name = "in";
-            carried[ncarried].data = fbuf;
-            carried[ncarried].len = full_len;
-            ncarried++;
-            need = (uint64_t)full_len + sum_usize;
-        } else {
-            need = sum_usize;
+    if (!use_io) carried[ncarried++] = (scratch_file){"in", full_len};
+    carried[ncarried++] = (scratch_file){"table", table_len};
+    if (tool_scratch_grow(dir, sizeof dir, sum_usize, carried, ncarried) != 0)
+        goto out;
+    if (strncmp(pin, dir, strlen(dir)) != 0 || pin[strlen(dir)] != '/') {
+        cpack_scratch_paths(dir, pin, ptable, precipe, pout, pmap, pmdir);
+        if (fmap_len) {
+            cpack_munmap_ro(fbuf, fmap_len);
+            fbuf = cpack_mmap_ro(pin, full_len, &fmap_len);
+            if (!fbuf || fmap_len != full_len) goto out;
         }
-        carried[ncarried].name = "table";
-        carried[ncarried].data = table;
-        carried[ncarried].len = table_len;
-        ncarried++;
-        if (tool_scratch_grow(dir, sizeof dir, need,
-                              carried, ncarried) != 0) {
-            if (getenv("INVFS_DEBUG_PACKS"))
-                fprintf(stderr, "[cpack] scratch refused for %s\n", name);
-            goto out;
-        }
-        /* the migration may have moved the directory: every path built from
-         * it above is stale, and they are cheap to rebuild. */
-        snprintf(pin, sizeof pin, "%s/in", dir);
-        snprintf(ptable, sizeof ptable, "%s/table", dir);
-        snprintf(precipe, sizeof precipe, "%s/recipe", dir);
-        snprintf(pout, sizeof pout, "%s/out", dir);
-        snprintf(pmap, sizeof pmap, "%s/map", dir);
-        snprintf(pmdir, sizeof pmdir, "%s/mbr", dir);
     }
 
     /* 2. admission: decompression memory is governed by dec_mem_limit
@@ -4936,45 +5032,62 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
     if (invfs_codec_pack_cmd(pc, INVFS_PACK_CMD_STRIP, in_operand, NULL,
                              NULL, NULL, precipe) != 0)
         { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] strip failed\n"); goto out; }
-    /* 3b. WP641 recipe admission (INVFS_CPACK_RECIPE_MAX, MiB; UNSET = no
-     * limit, so no decomposition that works today changes).
-     *
-     * The recipe is slurped whole (`recipe` below) and then written as one
-     * blob, so this lane's RAM is O(recipe) even when the container streams.
-     * Usually that is nothing -- a few KiB of headers -- but a pack that
-     * keeps its container's NON-member bytes byte-exact stores the
-     * COMPLEMENT OF THE MEMBERS in the recipe: measured on this leg's 16 GiB
-     * / 200 x 60 MiB NTFS corpus the recipe is 4,596,965,280 B (pin 16 GiB
-     * minus 12 GiB of members). Streaming the pin is what made such a
-     * container reachable at all, and the very next step is a 4.6 GiB
-     * malloc: on a 7 GiB box with ~2 GiB available the sweep was OOM-killed
-     * there (2026-10-21T11:05, right after this point). An OOM kill is not a
-     * refusal an operator can read, and it takes the whole sweep with it, so
-     * refuse by NAME first and let the generic floor keep the bytes.
-     *
-     * Deliberately no default constant: any default turns decompositions
-     * that work on a big-RAM box today into generic-floor ones, and the
-     * honest default is "as much RAM as this box has". Deriving that here
-     * needs MemAvailable, which src/core/tool_scratch.c:184 already reads;
-     * exporting it is the follow-up, and until then the knob is explicit. */
     {
-        uint64_t rmax = 0;
         const char *renv = getenv("INVFS_CPACK_RECIPE_MAX");
+        uint64_t rmax = renv && *renv ? strtoull(renv, NULL, 10) << 20 : 0;
         struct stat rst;
-        if (renv && *renv) rmax = strtoull(renv, NULL, 10) << 20;
-        if (rmax && stat(precipe, &rst) == 0 && rst.st_size > 0 &&
-            (uint64_t)rst.st_size > rmax) {
-            fprintf(stderr,
-                    "cpack: %s: %s: the recipe is %llu bytes and the engine "
-                    "holds it in RAM whole; the limit is %llu bytes "
-                    "(INVFS_CPACK_RECIPE_MAX, MiB). Declining: the file keeps "
-                    "its own bytes and the generic floor may re-encode it."
-                    "\n", pc->name, name,
-                    (unsigned long long)rst.st_size, (unsigned long long)rmax);
+        if (stat(precipe, &rst) != 0 || rst.st_size < 0) goto out;
+        recipe_len = (uint64_t)rst.st_size;
+        if (rmax && recipe_len > rmax) {
+            fprintf(stderr, "cpack: %s: %s: recipe is %llu bytes, above "
+                            "INVFS_CPACK_RECIPE_MAX (%llu bytes)\n",
+                    pc->name, name, (unsigned long long)recipe_len,
+                    (unsigned long long)rmax);
             goto out;
         }
+        ranged_recipe = def->map && recipe_len > CPACK_RECIPE_INLINE_MAX;
+        if (recipe_len > MAX_FILE_SIZE) goto out;
+        if (ranged_recipe) {
+            uint64_t recipe_blocks = (recipe_len + INVFS_SEGMENT_SIZE - 1) /
+                                     INVFS_SEGMENT_SIZE;
+            uint64_t recipe_space = recipe_blocks *
+                                   (INVFS_SEGMENT_SIZE + INVFS_BLOCK_SIZE);
+            if (sweep_enospc(v, sum_usize / 2 + recipe_space + INVFS_ENOSPC_MARGIN)) {
+                if (vol_stamp_class(v, inode_id, INVFS_CLASS_DEFER_ENOSPC,
+                                    (uint8_t)pc->algo, pc->generation) < 0)
+                    fprintf(stderr, "cpack: %s: could not record DEFER_ENOSPC\n",
+                            name);
+                rc = 1;
+                goto out;
+            }
+        }
+        if (!ranged_recipe &&
+            (recipe_len > UINT32_MAX ||
+             slurp_file(precipe, &recipe, &inline_recipe_len) != 0 ||
+             inline_recipe_len != recipe_len))
+            goto out;
     }
-    if (slurp_file(precipe, &recipe, &recipe_len) != 0) { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] recipe slurp failed\n"); goto out; }
+
+    {
+        uint64_t need = sum_usize;
+        char before[sizeof dir];
+        if (!def->map) {
+            if (full_len > UINT64_MAX - need) goto out;
+            need += full_len;
+        }
+        carried[ncarried++] = (scratch_file){"recipe", recipe_len};
+        memcpy(before, dir, strlen(dir) + 1);
+        if (tool_scratch_grow(dir, sizeof dir, need, carried, ncarried) != 0)
+            goto out;
+        if (strcmp(before, dir) != 0) {
+            cpack_scratch_paths(dir, pin, ptable, precipe, pout, pmap, pmdir);
+            if (fmap_len) {
+                cpack_munmap_ro(fbuf, fmap_len);
+                fbuf = cpack_mmap_ro(pin, full_len, &fmap_len);
+                if (!fbuf || fmap_len != full_len) goto out;
+            }
+        }
+    }
 
     /* 4. extract every member into the scratch dir as "<idx>"; the pack
      * must produce exactly the announced byte count.
@@ -5016,7 +5129,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         for (i = 0; i < nmem; i++) {
             if (acc && acc + mem[i].usize > cpack_batch_max_bytes()) {
                 if (cpack_batch_run(pc, table, table_len, start, i,
-                                    in_operand, ptable, pmslash) != 0)
+                                    in_operand, pmslash) != 0)
                     { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] extract_batch [%zu,%zu) failed\n", start, i); goto out; }
                 batch_calls++;
                 start = i;
@@ -5027,7 +5140,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         /* the tail, plus the whole table when nmem is 1 or the total fits */
         if (start < nmem) {
             if (cpack_batch_run(pc, table, table_len, start, nmem,
-                                in_operand, ptable, pmslash) != 0)
+                                in_operand, pmslash) != 0)
                 { if (getenv("INVFS_DEBUG_PACKS")) fprintf(stderr,"[cpack] extract_batch [%zu,%zu) failed\n", start, nmem); goto out; }
             batch_calls++;
         }
@@ -5099,9 +5212,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
          * owns the header. Stamp THIS pack's generation into the v2 header so
          * a later sweep can tell a current decomposition from a stale one (and
          * migrate the stale one from the reconstructed stream). */
-        if (def->decomp_gen && map_len >= 12 &&
-            (memcmp(mapb, CPACK_MAP_MAGIC2, 4) == 0 ||
-             memcmp(mapb, CPACK_MAP_MAGIC2K, 4) == 0)) {
+        if (def->decomp_gen && map_len >= 12 && cpack_map_is_v2(mapb)) {
             uint32_t g = pc->generation;
             memcpy(mapb + 8, &g, 4);
         }
@@ -5127,7 +5238,10 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
          * the pack -- a pack that emits kind 4 is describing a file it has
          * never seen. A kind-4 entry here is therefore refused by the
          * validator with its own sentence, before anything reaches disk. */
-        if (cpack_map_validate(ments, nments, (uint64_t)full_len,
+        if (cpack_map_is_ranged(mapb) || cpack_map_has_recipe_file(ments, nments))
+            map_why = "the pack supplied an engine-owned ranged recipe layout";
+        if (map_why ||
+            cpack_map_validate(ments, nments, (uint64_t)full_len,
                                (uint64_t)recipe_len, mem_sorted, nmem, 0,
                                &map_why) != 0) {
             fprintf(stderr, "sweep: %s: %s: map does not partition the "
@@ -5234,20 +5348,29 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         cpack_member *msort = cpack_members_sorted(mem, nmem);
         uint8_t *head = (uint8_t *)malloc(CPACK_LEAF_HEAD);
         uint64_t *loff = NULL;      /* blob offset per idx-sorted member */
+        uint8_t *sources = (uint8_t *)calloc(nmem, 1);
         size_t nleaf = 0;
         uint64_t total = 0;
         invfs_wsession *wss = NULL;
         int bad = 0;
 
         loff = (uint64_t *)malloc((nmem ? nmem : 1) * sizeof *loff);
-        if (!msort || !head || !loff) {
+        if (!msort || !head || !loff || !sources) {
             fprintf(stderr, "sweep: %s: member layout alloc failed\n",
                     pc->name);
-            free(msort); free(head); free(loff);
+            free(msort); free(head); free(loff); free(sources);
             vol_transcode_abort(v, name);
             goto out;
         }
         for (i = 0; i < nmem; i++) loff[i] = UINT64_MAX;
+        for (i = 0; i < nments; i++) {
+            uint8_t kind = ments[i].kind;
+            if (kind == CPACK_MAP_KIND_MEMBER || kind == CPACK_MAP_KIND_REPRO ||
+                kind == CPACK_MAP_KIND_LZNT1) {
+                const cpack_member *m = cpack_member_find(msort, nmem, ments[i].idx);
+                if (m) sources[m - msort] |= kind == CPACK_MAP_KIND_MEMBER ? 1 : 2;
+            }
+        }
         cpack_blob_name(bn, sizeof bn, name);
         for (i = 0; i < nmem && !bad; i++) {
             const cpack_member *m = &msort[i];
@@ -5255,7 +5378,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
             uint8_t *mb = NULL, *win = NULL;
             FILE *mf = NULL;
             size_t mlen = 0;
-            int leaf = 1;
+            int leaf = !def->map || sources[i] == 1;
 
             snprintf(pm, sizeof pm, "%s/%u", pmdir, m->idx);
             mlen = (size_t)m->usize;
@@ -5283,7 +5406,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
                     break;
                 }
             }
-            if (cpack_leaf_mode() && m->usize >= CPACK_LEAF_MIN_USIZE) {
+            if (leaf && cpack_leaf_mode() && m->usize >= CPACK_LEAF_MIN_USIZE) {
                 size_t hlen = mlen < CPACK_LEAF_HEAD ? mlen
                                                     : (size_t)CPACK_LEAF_HEAD;
                 if (mf) {
@@ -5303,7 +5426,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
                  * a nested image is exactly the kind of member that does not
                  * fit in RAM) */
                 cpack_mbr_name(mn, sizeof mn, name, m->idx, m->sname);
-                if (mf ? !cpack_member_inode_stream(v, mn, mf, mlen, win,
+                if (mf ? !cpack_store_scratch_file(v, mn, mf, mlen, win,
                                                     CPACK_COMMIT_CHUNK)
                        : !vol_create_file(v, mn, mb, mlen)) {
                     fprintf(stderr, "sweep: %s: member inode failed for %s\n",
@@ -5392,6 +5515,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         free(msort);
         free(head);
         free(loff);
+        free(sources);
         if (bad) {
             fprintf(stderr, "sweep: %s: packed layout failed (%s)\n",
                     pc->name, bn);
@@ -5415,7 +5539,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
             FILE *mf = cpack_member_openf(pmdir, mem[i].idx, &mlen);
             uint8_t *win = (uint8_t *)malloc(CPACK_COMMIT_CHUNK);
             int ok = mf && win && mlen == (size_t)mem[i].usize &&
-                     cpack_member_inode_stream(v, mn, mf, mlen, win,
+                     cpack_store_scratch_file(v, mn, mf, mlen, win,
                                                CPACK_COMMIT_CHUNK);
             free(win);
             if (mf) fclose(mf);
@@ -5457,107 +5581,140 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         }
     }
     if (def->map) {
-        /* 6. commit, seekable (ABI v1.1): the recipe record flips the name
-         * with the old RAW record still intact, the map guard then proves
-         * the stored state bit-exact THROUGH THE REAL READ PATH (recipe
-         * segment reads + member sibling vol_read_range -- streaming, no
-         * rebuild exec), and !mbrmap lands LAST: its presence on disk is
-         * the "the guard passed" marker, so a crash mid-commit can only
-         * fall back to the pack's rebuild exec (or fail loudly with the
-         * pack absent), never serve an unguarded map. A guard/write
-         * failure rolls the name back onto the untouched old record and
-         * purges the siblings, like a rebuild-guard refusal.
-         *
-         * ABI v3 host I/O moves ONE of those steps (ADR-015): the map guard
-         * runs BEFORE the recipe record is created, because its reference --
-         * the container's own bytes -- is reachable through the name that the
-         * create replaces. The order is preserved for every other pack, which
-         * has a pinned copy and therefore no reason to move. The guard's proof
-         * is the same either way; see struct cpack_guard. */
+        /* Guard ranged recipes before replacing the parent: all their
+         * sources are already in the volume. Inline recipes retain the
+         * existing commit order and host-I/O read-back check. */
         char mbn[288];
         uint64_t newino, old_pos = 0, old_ctime = 0;
         struct cpack_guard gd;
         (void)old_pos; (void)old_ctime;
 
         memset(&gd, 0, sizeof gd);
-        if (use_io) {
-            /* ADR-015. With no pin, the guard's two inputs have to come from
-             * somewhere other than a scratch copy, and both do:
-             *   reference -- the container read back from the volume through
-             *     the SAME ranged path the pack's io->pread used, which is
-             *     only possible while the record under this name is still the
-             *     container (vol_create_blob_file flips it in place);
-             *   recipe    -- the bytes just striped out, handed over as they
-             *     are. Serving from byte-identical sources gives
-             *     byte-identical output, so this is the same bar; the one
-             *     fact it cannot see (that the recipe the volume STORES is
-             *     the recipe handed over) is checked right after the create
-             *     against the stored recipe segment, through the same
-             *     CRC-checked reader every later read uses.
-             * Nothing has been published at that point, so a refusal needs no
-             * rollback: the name never moved. */
-            gd.full = NULL;
-            gd.ref_ino = inode_id;
-            gd.recipe = recipe;
-            gd.recipe_len = recipe_len;
-            if (cpack_map_guard(v, name, &gd, full_len,
-                                ments, nments, mem_sorted, nmem) != 0) {
-                fprintf(stderr, "sweep: %s: %s: map guard refused, "
-                                "decomposition abandoned\n", pc->name, name);
+        snprintf(mbn, sizeof mbn, "%s!mbrmap", name);
+        if (ranged_recipe) {
+            char rn[288];
+            uint8_t *win = (uint8_t *)malloc(CPACK_COMMIT_CHUNK);
+            FILE *rf = fopen(precipe, "rb");
+            uint64_t stored_len;
+            int stored;
+            snprintf(rn, sizeof rn, "%s%s", name, CPACK_RECIPE_SUFFIX);
+            stored = win && rf && cpack_store_scratch_file(v, rn, rf,
+                                  recipe_len, win, CPACK_COMMIT_CHUNK);
+            if (rf) fclose(rf);
+            free(win);
+            if (!stored ||
+                vol_stat_full(v, rn, &gd.recipe_file, &stored_len, NULL) != 0 ||
+                !gd.recipe_file || stored_len != recipe_len) {
+                fprintf(stderr, "sweep: %s: ranged recipe write failed\n", name);
                 vol_transcode_abort(v, name);
                 goto out;
             }
-        }
-
-        newino = vol_create_blob_file(v, name, recipe, recipe_len,
-                                      (uint64_t)full_len, pc->algo);
-        if (!newino) {
-            /* no space for the main record: NOT a guard refusal (the
-             * vol_jxl_retry convention) -- leave unstamped, a retry
-             * re-arms */
-            fprintf(stderr, "sweep: %s container create failed (%s)\n",
-                    pc->name, name);
-            vol_transcode_abort(v, name);
-            goto out;
-        }
-        if (use_io) {
-            /* The stored recipe must be the recipe we proved above. Read it
-             * back the way every later read does: the recipe segment, CRC
-             * checked, zstd frame decoded when the writer compressed it. */
-            uint8_t *rchk = NULL;
-            size_t rchk_len = 0;
-            int rok = cpack_recipe_seg(v, newino, &rchk, &rchk_len) == 0 &&
-                      rchk_len == recipe_len &&
-                      (recipe_len == 0 || memcmp(rchk, recipe, recipe_len) == 0);
-            free(rchk);
-            if (!rok) {
-                fprintf(stderr, "sweep: %s: %s: stored recipe differs from "
-                                "the guarded one, decomposition abandoned\n",
-                        pc->name, name);
-                cpack_rollback_commit(v, newino, inode_id, name, old_pos,
-                                      (uint64_t)full_len, old_ctime);
+            cpack_map_use_recipe_file(mapb, ments, nments);
+            gd.full = use_io ? NULL : fbuf;
+            gd.ref_ino = use_io ? inode_id : 0;
+            gd.recipe_len = recipe_len;
+            /* Publish the guarded map before replacing the RAW inode. Its
+             * codec assignment makes the map reachable by readers. */
+            if (cpack_map_guard(v, name, &gd, full_len, ments, nments,
+                                mem_sorted, nmem) != 0) {
+                fprintf(stderr, "sweep: %s: ranged recipe map guard refused\n", name);
+                vol_transcode_abort(v, name);
                 goto out;
             }
+            if (!vol_create_file(v, mbn, mapb, map_len)) {
+                fprintf(stderr, "sweep: %s: member map inode failed\n", name);
+                vol_transcode_abort(v, name);
+                goto out;
+            }
+            newino = vol_create_blob_file(v, name, cpack_recipe_file_marker,
+                                          sizeof cpack_recipe_file_marker,
+                                          (uint64_t)full_len, pc->algo);
+            if (!newino) {
+                vol_transcode_abort(v, name);
+                goto out;
+            }
+            if (getenv("INVFS_DEBUG_PACKS"))
+                fprintf(stderr, "[cpack] %s: stored ranged recipe (%llu bytes)\n",
+                        name, (unsigned long long)recipe_len);
         } else {
-            memset(&gd, 0, sizeof gd);
-            gd.full = fbuf;
-            gd.recipe_ino = newino;
-            if (cpack_map_guard(v, name, &gd, full_len,
-                                ments, nments, mem_sorted, nmem) != 0) {
-                fprintf(stderr, "sweep: %s: %s: map guard refused, "
-                                "decomposition abandoned\n", pc->name, name);
+            if (use_io) {
+                /* ADR-015. With no pin, the guard's two inputs have to come from
+                 * somewhere other than a scratch copy, and both do:
+                 *   reference -- the container read back from the volume through
+                 *     the SAME ranged path the pack's io->pread used, which is
+                 *     only possible while the record under this name is still the
+                 *     container (vol_create_blob_file flips it in place);
+                 *   recipe    -- the bytes just striped out, handed over as they
+                 *     are. Serving from byte-identical sources gives
+                 *     byte-identical output, so this is the same bar; the one
+                 *     fact it cannot see (that the recipe the volume STORES is
+                 *     the recipe handed over) is checked right after the create
+                 *     against the stored recipe segment, through the same
+                 *     CRC-checked reader every later read uses.
+                 * Nothing has been published at that point, so a refusal needs no
+                 * rollback: the name never moved. */
+                gd.full = NULL;
+                gd.ref_ino = inode_id;
+                gd.recipe = recipe;
+                gd.recipe_len = recipe_len;
+                if (cpack_map_guard(v, name, &gd, full_len,
+                                    ments, nments, mem_sorted, nmem) != 0) {
+                    fprintf(stderr, "sweep: %s: %s: map guard refused, "
+                                    "decomposition abandoned\n", pc->name, name);
+                    vol_transcode_abort(v, name);
+                    goto out;
+                }
+            }
+
+            newino = vol_create_blob_file(v, name, recipe, inline_recipe_len,
+                                          (uint64_t)full_len, pc->algo);
+            if (!newino) {
+                /* no space for the main record: NOT a guard refusal (the
+                 * vol_jxl_retry convention) -- leave unstamped, a retry
+                 * re-arms */
+                fprintf(stderr, "sweep: %s container create failed (%s)\n",
+                        pc->name, name);
+                vol_transcode_abort(v, name);
+                goto out;
+            }
+            if (use_io) {
+                /* The stored recipe must be the recipe we proved above. Read it
+                 * back the way every later read does: the recipe segment, CRC
+                 * checked, zstd frame decoded when the writer compressed it. */
+                uint8_t *rchk = NULL;
+                size_t rchk_len = 0;
+                int rok = cpack_recipe_seg(v, newino, &rchk, &rchk_len) == 0 &&
+                          rchk_len == recipe_len &&
+                          (recipe_len == 0 || memcmp(rchk, recipe, recipe_len) == 0);
+                free(rchk);
+                if (!rok) {
+                    fprintf(stderr, "sweep: %s: %s: stored recipe differs from "
+                                    "the guarded one, decomposition abandoned\n",
+                            pc->name, name);
+                    cpack_rollback_commit(v, newino, inode_id, name, old_pos,
+                                          (uint64_t)full_len, old_ctime);
+                    goto out;
+                }
+            } else {
+                memset(&gd, 0, sizeof gd);
+                gd.full = fbuf;
+                gd.recipe_ino = newino;
+                if (cpack_map_guard(v, name, &gd, full_len,
+                                    ments, nments, mem_sorted, nmem) != 0) {
+                    fprintf(stderr, "sweep: %s: %s: map guard refused, "
+                                    "decomposition abandoned\n", pc->name, name);
+                    cpack_rollback_commit(v, newino, inode_id, name, old_pos,
+                                          (uint64_t)full_len, old_ctime);
+                    goto out;
+                }
+            }
+            if (!vol_create_file(v, mbn, mapb, map_len)) {
+                fprintf(stderr, "sweep: %s: member map inode failed (%s)\n",
+                        pc->name, mbn);
                 cpack_rollback_commit(v, newino, inode_id, name, old_pos,
                                       (uint64_t)full_len, old_ctime);
                 goto out;
             }
-        }
-        snprintf(mbn, sizeof mbn, "%s!mbrmap", name);
-        if (!vol_create_file(v, mbn, mapb, map_len)) {
-            fprintf(stderr, "sweep: %s: member map inode failed (%s)\n",
-                    pc->name, mbn);
-            cpack_rollback_commit(v, newino, inode_id, name, old_pos,
-                                  (uint64_t)full_len, old_ctime);
-            goto out;
         }
         /* the commit is complete: !mbrmap is down, so nothing can roll the
          * name back onto the old record and the superseded recipe's blocks
@@ -5573,7 +5730,7 @@ int vol_containerpack_sweep(invfs_volume *v, uint64_t inode_id,
         vol_stamp_class(v, newino, INVFS_CLASS_CONTAINER,
                         (uint8_t)pc->algo, pc->generation);
     } else {
-        uint64_t newino = vol_create_blob_file(v, name, recipe, recipe_len,
+        uint64_t newino = vol_create_blob_file(v, name, recipe, inline_recipe_len,
                                                (uint64_t)full_len, pc->algo);
         if (!newino) {
             /* no space for the main record: NOT a guard refusal (the
@@ -5833,7 +5990,7 @@ int pack_container_rebuild(invfs_volume *v, const invfs_codec *pc,
     (void)dst; (void)want_len;
     return -1;   /* the POSIX tool layer does not exist on Windows */
 #else
-    char dir[64], precipe[128], pout[128], pmdir[192], tn[288];
+    char dir[112], precipe[128], pout[128], pmdir[192], tn[288];
     uint8_t *table = NULL, *outb = NULL;
     size_t table_len = 0, out_len = 0;
     cpack_member *mem = NULL;
@@ -5845,6 +6002,12 @@ int pack_container_rebuild(invfs_volume *v, const invfs_codec *pc,
     uint64_t *moff = NULL, blob_ino = 0;
     char bname[288];
 
+    if (recipe_len == sizeof cpack_recipe_file_marker &&
+        !memcmp(recipe, cpack_recipe_file_marker, recipe_len)) {
+        fprintf(stderr, "%s: %s: ranged recipe requires its member map\n",
+                pc->name, name);
+        return -1;
+    }
     snprintf(tn, sizeof tn, "%s!mbrt", name);
     {
         uint64_t tino = vol_find(v, tn);

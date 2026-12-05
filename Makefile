@@ -547,6 +547,7 @@ $(call PACKDIR,$(1))/bin/$(1): $(call PACKDIR,$(1))/$(1).c $(call PACKDIR,$(1))/
 	$(CC) $(if $(HELPER_CFLAGS_$(1)),$(HELPER_CFLAGS_$(1)),$(HELPER_CFLAGS)) -o $$@ $$< $(PLUGIN_EXTRA_$(1)) $(call PACK_LIBS,$(1))
 endef
 $(foreach p,$(CPACKS),$(eval $(call HELPER_RULE,$(p))))
+$(call PACKDIR,ntfs)/bin/ntfs $(call PACKDIR,ntfs)/libntfs.so: $(SRC)/include/ivpack_lznt1.h
 
 HELPERS := $(foreach p,$(CPACKS),$(call PACKDIR,$(p))/bin/$(p))
 
@@ -2015,6 +2016,7 @@ release: unflag all
 	      $(RELEASE_DIR)/packaging/debian/install
 	cp -a tools/sbin $(RELEASE_DIR)/tools/sbin
 	install -m755 tools/mkinitramfs.sh tools/initramfs-init.sh tools/verify-initramfs.sh $(RELEASE_DIR)/tools/
+	install -m644 tools/ntfs-normalize.py $(RELEASE_DIR)/tools/
 	install -m755 bin/busybox-static $(RELEASE_DIR)/bin/
 	cd $(RELEASE_DIR)/tools && sed -i 's/\r$$//' mkinitramfs.sh initramfs-init.sh verify-initramfs.sh
 	find $(RELEASE_DIR)/tools/sbin $(RELEASE_DIR)/packaging -type f -exec sed -i 's/\r$$//' {} + 2>/dev/null || true
