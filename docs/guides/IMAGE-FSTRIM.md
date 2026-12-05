@@ -32,7 +32,7 @@ What the script enforces:
 
 1. **Same-mount zero-copy reflink clone** via `copy_file_range(2)` (`invf_copy_file_range` in `src/cli/fuse_fs.c`) into a hidden staging file — no byte-by-byte copy. Note that `cp --reflink=always` fails with `ENOTTY` on FUSE (`invf_ioctl` does not implement `FICLONE`), whereas `cp --reflink=auto` and `copy_file_range(2)` use zero-copy.
 2. **Loop attach & discard check** (`losetup -f -P --show` + verifying `/sys/block/loopX/queue/discard_max_bytes` is non-zero). Partition tables are probed automatically (`lsblk`); non-FS partitions such as `swap` are skipped.
-3. **RW mount + `fstrim -v`** on the staging clone only. The kernel `loop` driver translates `FITRIM` into `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` against `invf-fuse` (`invf_fallocate` in `src/cli/fuse_fs.c`).
+3. **RW mount + `fstrim -v`** on the staging clone only (`ntfs3` requires `-o discard` to enable `FITRIM`). The kernel `loop` driver translates `FITRIM` into `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` against `invf-fuse` (`invf_fallocate` in `src/cli/fuse_fs.c`).
 4. **Live-file verification (`--verify full` default):** mounts the original **read-only** (`ro,noload` on `ext*`, `ro,norecovery` on `xfs`, `ro,rescue=nologreplay` on `btrfs`, `ro` otherwise) alongside the trimmed clone (`ro`) and compares the entire directory tree, file sizes, symlink targets, and SHA-256 of every regular file.
 5. **Original left intact unless `--replace` passes cleanly:** any failure aborts and cleans up the staging clone.
 

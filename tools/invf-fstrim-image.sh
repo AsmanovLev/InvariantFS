@@ -216,8 +216,11 @@ mount_rw_for_trim() {
     local dev="$1" fstype="$2" target="$3"
     case "$fstype" in
         ntfs)
+            if ! grep -qw ntfs3 /proc/filesystems; then
+                modprobe -q ntfs3 2>/dev/null || true
+            fi
             if grep -qw ntfs3 /proc/filesystems; then
-                mount -t ntfs3 "$dev" "$target" && return 0
+                mount -t ntfs3 -o discard "$dev" "$target" && return 0
             fi
             mount "$dev" "$target"
             ;;
