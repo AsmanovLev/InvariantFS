@@ -976,6 +976,106 @@ static void test_reclaim(invfs_volume *v)
        "reclaim returns the allocator to its baseline");
 }
 
+/* Deleting a key can lengthen a parent separator (via bt_rebalance() on child
+ * underflow or via bt_del_rec()'s oldmin replacement). When the parent page is
+ * nearly full (e.g. 4094/4096 B), that separator growth overflows 4 KiB and
+ * must split cleanly instead of failing bt_write() (stand fold failure #2858). */
+static void fill_ord_key(uint8_t *kb, uint16_t klen, uint32_t idx)
+{
+    memset(kb, 0, klen);
+    kb[0] = (uint8_t)(idx >> 24);
+    kb[1] = (uint8_t)(idx >> 16);
+    kb[2] = (uint8_t)(idx >> 8);
+    kb[3] = (uint8_t)idx;
+}
+
+static int build_near_full_parent_tree(invfs_volume *v, invfs_blkptr *root_out,
+                                       int underflow_leg)
+{
+    static uint8_t vbuf[2200];
+    uint8_t kb[80];
+    invfs_blkptr root = empty_root();
+    uint32_t i;
+
+    for (i = 0; i < 2200; i++)
+        vbuf[i] = (uint8_t)(0xA5u ^ (i & 0xffu));
+
+    /* sizeof(invfs_page_hdr)=20, sizeof(invfs_blkptr)=24 => 24B key takes 50B
+     * per internal record; 81 leaves = 20 + 81*50 = 4070/4096B (26B spare). */
+    for (i = 0; i < 162u; i++) {
+        uint16_t klen = 24u;
+        uint16_t vlen = 2000u;
+        if (underflow_leg) {
+            if (i == 158u) vlen = 1900u;
+            else if (i == 159u) vlen = 1400u;
+            else if (i == 161u) { klen = 80u; vlen = 1940u; }
+        } else {
+            if (i == 160u) vlen = 1900u;
+            else if (i == 161u) { klen = 80u; vlen = 2050u; }
+        }
+        fill_ord_key(kb, klen, i);
+        if (btree_upsert(v, root, (bt_key){kb, klen}, (bt_val){vbuf, vlen}, &root) != 0)
+            return -1;
+    }
+    *root_out = root;
+    return 0;
+}
+
+static void test_delete_internal_overflow(invfs_volume *v)
+{
+    invfs_blkptr root = empty_root();
+    uint8_t kb[80];
+    bt_stat st;
+    bt_val val;
+    int found = 0;
+    uint32_t i;
+    char err[128];
+
+    printf("delete: internal-node separator growth overflow (rebalance + min-key)\n");
+
+    /* Leg 1: underflow + bt_rebalance() promotes 80B separator into 4070B parent */
+    ok(build_near_full_parent_tree(v, &root, 1) == 0,
+       "build 81-child tree with 4070/4096 B root (underflow leg)");
+    ok(btree_check(v, root, &st, NULL, 0) == 0 && st.height == 2 && st.nkeys == 162,
+       "underflow leg preconditions (height=2, 162 keys)");
+    fill_ord_key(kb, 24u, 158u);
+    ok(btree_delete(v, root, (bt_key){kb, 24u}, &root) == 0,
+       "btree_delete succeeds when bt_rebalance overflows parent");
+    err[0] = 0;
+    ok(btree_check(v, root, &st, err, sizeof err) == 0,
+       "tree structurally valid after rebalance parent split");
+    ok(st.height == 3 && st.nkeys == 161,
+       "parent root split promoted to height 3 with 161 live keys");
+    fill_ord_key(kb, 80u, 161u);
+    ok(btree_search(v, root, (bt_key){kb, 80u}, &val, &found) == 0 && found && val.n == 1940u,
+       "promoted long-separator key remains searchable");
+
+    /* Leg 2: non-underflow oldmin replacement promotes 80B separator into 4070B parent */
+    fake_vol_reset(v);
+    root = empty_root();
+    ok(build_near_full_parent_tree(v, &root, 0) == 0,
+       "build 81-child tree with 4070/4096 B root (oldmin leg)");
+    ok(btree_check(v, root, &st, NULL, 0) == 0 && st.height == 2 && st.nkeys == 162,
+       "oldmin leg preconditions (height=2, 162 keys)");
+    fill_ord_key(kb, 24u, 160u);
+    ok(btree_delete(v, root, (bt_key){kb, 24u}, &root) == 0,
+       "btree_delete succeeds when oldmin replacement overflows parent");
+    err[0] = 0;
+    ok(btree_check(v, root, &st, err, sizeof err) == 0,
+       "tree structurally valid after oldmin parent split");
+    ok(st.height == 3 && st.nkeys == 161,
+       "oldmin split promoted to height 3 with 161 live keys");
+    for (i = 0; i < 162u; i++) {
+        uint16_t klen = (i == 161u) ? 80u : 24u;
+        fill_ord_key(kb, klen, i);
+        found = -1;
+        if (btree_search(v, root, (bt_key){kb, klen}, &val, &found) != 0 ||
+            found != (i != 160u))
+            break;
+    }
+    ok(i == 162u, "all 161 remaining keys (and absence of 160) verified");
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : "/tmp";
@@ -1047,6 +1147,8 @@ int main(int argc, char **argv)
     test_wide_records(v);
     fake_vol_reset(v);
     test_wide_split_internal(v);
+    fake_vol_reset(v);
+    test_delete_internal_overflow(v);
 
     fake_vol_close(v);
     free(v);

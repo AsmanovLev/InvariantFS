@@ -141,13 +141,14 @@ typedef struct {
     int          level;
 } bt_up;
 
-/* Result of a recursive deletion. node.pba == 0 means "this subtree is now
- * empty" and the caller must drop the entry. */
+/* Result of a recursive deletion. up.node.pba == 0 (with up.nptr == 1) means
+ * "this subtree is now empty" and the caller must drop the entry. Separator
+ * key updates during rebalance/min-key replacement can grow an internal page past
+ * INVFS_BLOCK_SIZE, so delete can also return a 2- or 3-way split via `up`. */
 typedef struct {
-    invfs_blkptr node;
+    bt_up        up;
     int          underflow;
     int          changed;
-    int          level;
 } bt_dn;
 
 /* WP86: bt_range / bt_quarantine (the quarantined key ranges) are declared in
@@ -553,6 +554,110 @@ int btree_search(invfs_volume *v, invfs_blkptr root,
 /* copy-on-write insert                                               */
 /* ------------------------------------------------------------------ */
 
+/* Write (e, n) as one page when it fits, or split 2-/3-way via bt_split3_point. */
+static int bt_finish_node(invfs_volume *v, int level, uint64_t gen,
+                          const bt_ent *e, int n, bt_up *out)
+{
+    int cut[2];
+    int g;
+
+    out->level = level;
+    if (bt_used(level, e, n) <= INVFS_BLOCK_SIZE) {
+        if (bt_write(v, level, gen, e, n, &out->node) != 0)
+            return -1;
+        out->nptr = 1;
+        return 0;
+    }
+    g = bt_split3_point(level, e, n, cut);
+    if (g < 2)
+        return -1;
+    if (bt_write(v, level, gen, e, cut[0], &out->node) != 0)
+        return -1;
+    if (g == 3) {
+        if (bt_write(v, level, gen, e + cut[0], cut[1] - cut[0],
+                     &out->mid) != 0)
+            return -1;
+        if (bt_write(v, level, gen, e + cut[1], n - cut[1],
+                     &out->right) != 0)
+            return -1;
+    } else if (bt_write(v, level, gen, e + cut[0], n - cut[0],
+                        &out->right) != 0) {
+        return -1;
+    }
+    out->nptr = g;
+    return 0;
+}
+
+/* Splice a child's 2- or 3-way split into internal records `e[*pn]` at index i.
+ * mkbuf/rkbuf must stay alive until the caller serializes `e`. */
+static int bt_splice_children(invfs_volume *v, bt_ent *e, int *pn, int i,
+                              const bt_up *cu, uint8_t *mkbuf, uint8_t *rkbuf)
+{
+    bt_key rk;
+    bt_key mk = { NULL, 0 };
+    int j, add = cu->nptr - 1, n = *pn;
+
+    if (bt_first_key(v, cu->right, rkbuf, &rk) != 0)
+        return -1;
+    if (add == 2 && bt_first_key(v, cu->mid, mkbuf, &mk) != 0)
+        return -1;
+    e[i].child = cu->node;
+    if (n + add > BT_MAX_ENTRIES)
+        return -1;
+    /* Read the tail add slots lower when shifting up by add (WP89). */
+    for (j = n + add - 1; j > i + add; j--)
+        e[j] = e[j - add];
+    e[i + 1].k = add == 2 ? mk.p : rk.p;
+    e[i + 1].klen = add == 2 ? mk.n : rk.n;
+    e[i + 1].child = add == 2 ? cu->mid : cu->right;
+    if (add == 2) {
+        e[i + 2].k = rk.p;
+        e[i + 2].klen = rk.n;
+        e[i + 2].child = cu->right;
+    }
+    *pn = n + add;
+    return 0;
+}
+
+/* Publish a new root one level above a split root (`up->nptr` == 2 or 3). */
+static int bt_grow_root(invfs_volume *v, const bt_up *up, uint64_t gen,
+                        invfs_blkptr *new_root_out)
+{
+    uint8_t k1[INVFS_BLOCK_SIZE], k2[INVFS_BLOCK_SIZE], k3[INVFS_BLOCK_SIZE];
+    bt_key m1, m2, m3;
+    bt_ent re[3];
+    invfs_blkptr r;
+
+    re[0].child = up->node;
+    if (bt_first_key(v, up->node, k1, &m1) != 0)
+        return -1;
+    re[0].k = m1.p;
+    re[0].klen = m1.n;
+    if (up->nptr == 3) {
+        re[1].child = up->mid;
+        if (bt_first_key(v, up->mid, k2, &m2) != 0)
+            return -1;
+        re[1].k = m2.p;
+        re[1].klen = m2.n;
+        re[2].child = up->right;
+        if (bt_first_key(v, up->right, k3, &m3) != 0)
+            return -1;
+        re[2].k = m3.p;
+        re[2].klen = m3.n;
+    } else {
+        re[1].child = up->right;
+        if (bt_first_key(v, up->right, k2, &m2) != 0)
+            return -1;
+        re[1].k = m2.p;
+        re[1].klen = m2.n;
+    }
+    if (bt_write(v, up->level + 1, gen, re, up->nptr, &r) != 0)
+        return -1;
+    r.flags |= INVFS_BP_ROOT;
+    *new_root_out = r;
+    return 0;
+}
+
 static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
                       bt_val val, uint64_t gen, bt_up *out)
 {
@@ -564,8 +669,7 @@ static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
      * the keys into the new page, which is a stack-use-after-scope. */
     uint8_t rkbuf[INVFS_BLOCK_SIZE], mkbuf[INVFS_BLOCK_SIZE];
     bt_ent *e = (bt_ent *)malloc(sizeof(bt_ent) * BT_MAX_ENTRIES);
-    int n, level, g;
-    int cut[2];
+    int n, level, rc;
 
     if (!e)
         return -1;
@@ -573,7 +677,6 @@ static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
         free(e);
         return -1;
     }
-    out->level = level;
 
     if (level == INVFS_PAGE_LEVEL_LEAF) {
         int pos = bt_lower_bound(e, n, key);
@@ -595,15 +698,6 @@ static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
             e[pos].vlen = val.n;
             n++;
         }
-        if (bt_used(level, e, n) <= INVFS_BLOCK_SIZE) {
-            if (bt_write(v, level, gen, e, n, &out->node) != 0) {
-                free(e);
-                return -1;
-            }
-            out->nptr = 1;
-            free(e);
-            return 0;
-        }
     } else {
         int i = bt_child_index(e, n, key);
         bt_up cu;
@@ -617,98 +711,15 @@ static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
         }
         if (cu.nptr == 1) {
             e[i].child = cu.node;
-            if (bt_used(level, e, n) <= INVFS_BLOCK_SIZE) {
-                if (bt_write(v, level, gen, e, n, &out->node) != 0) {
-                    free(e);
-                    return -1;
-                }
-                out->nptr = 1;
-                free(e);
-                return 0;
-            }
-        } else {
-            /* cu.nptr is 2 or 3: splice in (nptr - 1) separators at i+1..,
-             * each keyed by the FIRST key of the piece it introduces. The
-             * leftmost piece stays in record i. */
-            bt_key rk;
-            bt_key mk = { NULL, 0 };
-            int j, add = cu.nptr - 1;
-            if (bt_first_key(v, cu.right, rkbuf, &rk) != 0) {
-                free(e);
-                return -1;
-            }
-            if (add == 2 && bt_first_key(v, cu.mid, mkbuf, &mk) != 0) {
-                free(e);
-                return -1;
-            }
-            e[i].child = cu.node;
-            if (n + add > BT_MAX_ENTRIES) {
-                free(e);
-                return -1;
-            }
-            /* The tail moves up by `add` slots -- TWO of them for the
-             * three-way split, not one. The old `for (j = n; j > i + add;
-             * j--)` is the two-way loop generalised by changing only its
-             * bound: it shifts every tail record up by exactly one, so with
-             * add == 2 the topmost destination (n + add - 1) is never
-             * written. That slot kept whatever the malloc gave it, the page
-             * went out as a parent whose LAST child was null, and every
-             * later btree_search for a key past that separator returned -1
-             * (WP89: "vol_recipe_store failed" in the sweep's dedupe
-             * pass, then a non-zero sweep exit). Read the source `add`
-             * slots lower, not one. */
-            for (j = n + add - 1; j > i + add; j--)
-                e[j] = e[j - add];
-            e[i + 1].k = add == 2 ? mk.p : rk.p;
-            e[i + 1].klen = add == 2 ? mk.n : rk.n;
-            e[i + 1].child = add == 2 ? cu.mid : cu.right;
-            if (add == 2) {
-                e[i + 2].k = rk.p;
-                e[i + 2].klen = rk.n;
-                e[i + 2].child = cu.right;
-            }
-            n += add;
-            if (bt_used(level, e, n) <= INVFS_BLOCK_SIZE) {
-                if (bt_write(v, level, gen, e, n, &out->node) != 0) {
-                    free(e);
-                    return -1;
-                }
-                out->nptr = 1;
-                free(e);
-                return 0;
-            }
+        } else if (bt_splice_children(v, e, &n, i, &cu, mkbuf, rkbuf) != 0) {
+            free(e);
+            return -1;
         }
-        /* fall through: the internal page now overflows */
     }
 
-    g = bt_split3_point(level, e, n, cut);
-    if (g < 2) {
-        free(e);
-        return -1;
-    }
-    if (bt_write(v, level, gen, e, cut[0], &out->node) != 0) {
-        free(e);
-        return -1;
-    }
-    if (g == 3) {
-        if (bt_write(v, level, gen, e + cut[0], cut[1] - cut[0],
-                     &out->mid) != 0) {
-            free(e);
-            return -1;
-        }
-        if (bt_write(v, level, gen, e + cut[1], n - cut[1],
-                     &out->right) != 0) {
-            free(e);
-            return -1;
-        }
-    } else if (bt_write(v, level, gen, e + cut[0], n - cut[0],
-                        &out->right) != 0) {
-        free(e);
-        return -1;
-    }
-    out->nptr = g;
+    rc = bt_finish_node(v, level, gen, e, n, out);
     free(e);
-    return 0;
+    return rc;
 }
 
 int btree_upsert(invfs_volume *v, invfs_blkptr root, bt_key key,
@@ -745,45 +756,7 @@ int btree_upsert(invfs_volume *v, invfs_blkptr root, bt_key key,
         *new_root_out = up.node;
         return 0;
     }
-
-    {
-        /* The old root became up.nptr pages; the new root is one level up
-         * with up.nptr records: record k is keyed by the FIRST key of piece
-         * k and owns that piece's subtree. A 3-way split therefore needs 3
-         * records, not 2. */
-        uint8_t k1[INVFS_BLOCK_SIZE], k2[INVFS_BLOCK_SIZE], k3[INVFS_BLOCK_SIZE];
-        bt_key m1, m2, m3;
-        bt_ent re[3];
-        invfs_blkptr r;
-        re[0].child = up.node;
-        if (bt_first_key(v, up.node, k1, &m1) != 0)
-            return -1;
-        re[0].k = m1.p;
-        re[0].klen = m1.n;
-        if (up.nptr == 3) {
-            re[1].child = up.mid;
-            if (bt_first_key(v, up.mid, k2, &m2) != 0)
-                return -1;
-            re[1].k = m2.p;
-            re[1].klen = m2.n;
-            re[2].child = up.right;
-            if (bt_first_key(v, up.right, k3, &m3) != 0)
-                return -1;
-            re[2].k = m3.p;
-            re[2].klen = m3.n;
-        } else {
-            re[1].child = up.right;
-            if (bt_first_key(v, up.right, k2, &m2) != 0)
-                return -1;
-            re[1].k = m2.p;
-            re[1].klen = m2.n;
-        }
-        if (bt_write(v, up.level + 1, gen, re, up.nptr, &r) != 0)
-            return -1;
-        r.flags |= INVFS_BP_ROOT;
-        *new_root_out = r;
-        return 0;
-    }
+    return bt_grow_root(v, &up, gen, new_root_out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -908,6 +881,7 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
 {
     uint8_t buf[INVFS_BLOCK_SIZE];
     uint8_t ksc1[INVFS_BLOCK_SIZE], ksc2[INVFS_BLOCK_SIZE];
+    uint8_t rkbuf[INVFS_BLOCK_SIZE], mkbuf[INVFS_BLOCK_SIZE];
     bt_ent *e = (bt_ent *)malloc(sizeof(bt_ent) * BT_MAX_ENTRIES);
     int n, level;
 
@@ -917,12 +891,14 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
         free(e);
         return -1;
     }
-    out->level = level;
+    out->up.level = level;
 
     if (level == INVFS_PAGE_LEVEL_LEAF) {
         int pos = bt_lower_bound(e, n, key);
         if (pos >= n || bt_cmp_key(&e[pos], key) != 0) {
-            out->node = node;
+            out->up.node = node;
+            out->up.nptr = 1;
+            out->underflow = 0;
             out->changed = 0;
             free(e);
             return 0;
@@ -935,18 +911,20 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
         n--;
         *deleted = 1;
         if (n == 0) {
-            out->node.pba = 0;
-            out->node.gen = gen;
-            out->node.flags = 0;
+            out->up.node.pba = 0;
+            out->up.node.gen = gen;
+            out->up.node.flags = 0;
+            out->up.nptr = 1;
             out->underflow = 1;
             out->changed = 1;
             free(e);
             return 0;
         }
-        if (bt_write(v, level, gen, e, n, &out->node) != 0) {
+        if (bt_write(v, level, gen, e, n, &out->up.node) != 0) {
             free(e);
             return -1;
         }
+        out->up.nptr = 1;
         out->underflow = (!is_root && bt_used(level, e, n) < BT_MIN_FILL);
         out->changed = 1;
         free(e);
@@ -964,18 +942,34 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
             return -1;
         }
         if (!cd.changed) {
-            out->node = node;
+            out->up.node = node;
+            out->up.nptr = 1;
+            out->underflow = 0;
             out->changed = 0;
             free(e);
             return 0;
         }
-        if (cd.node.pba == 0) {
+        if (cd.up.node.pba == 0) {
             int j;
             for (j = i; j + 1 < n; j++)
                 e[j] = e[j + 1];
             n--;
+        } else if (cd.up.nptr > 1) {
+            if (vol_key_cmp(key.p, key.n, oldmin.p, oldmin.n) == 0) {
+                bt_key nm;
+                if (bt_first_key(v, cd.up.node, ksc1, &nm) != 0) {
+                    free(e);
+                    return -1;
+                }
+                e[i].k = nm.p;
+                e[i].klen = nm.n;
+            }
+            if (bt_splice_children(v, e, &n, i, &cd.up, mkbuf, rkbuf) != 0) {
+                free(e);
+                return -1;
+            }
         } else {
-            e[i].child = cd.node;
+            e[i].child = cd.up.node;
             if (cd.underflow) {
                 if (bt_rebalance(v, e, &n, i, gen, ksc1, ksc2) != 0) {
                     free(e);
@@ -983,7 +977,7 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
                 }
             } else if (vol_key_cmp(key.p, key.n, oldmin.p, oldmin.n) == 0) {
                 bt_key nm;
-                if (bt_first_key(v, cd.node, ksc1, &nm) != 0) {
+                if (bt_first_key(v, cd.up.node, ksc1, &nm) != 0) {
                     free(e);
                     return -1;
                 }
@@ -992,19 +986,21 @@ static int bt_del_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
             }
         }
         if (n == 0) {
-            out->node.pba = 0;
-            out->node.gen = gen;
-            out->node.flags = 0;
+            out->up.node.pba = 0;
+            out->up.node.gen = gen;
+            out->up.node.flags = 0;
+            out->up.nptr = 1;
             out->underflow = 1;
             out->changed = 1;
             free(e);
             return 0;
         }
-        if (bt_write(v, level, gen, e, n, &out->node) != 0) {
+        if (bt_finish_node(v, level, gen, e, n, &out->up) != 0) {
             free(e);
             return -1;
         }
-        out->underflow = (!is_root && bt_used(level, e, n) < BT_MIN_FILL);
+        out->underflow = (out->up.nptr == 1 && !is_root &&
+                          bt_used(level, e, n) < BT_MIN_FILL);
         out->changed = 1;
         free(e);
         return 0;
@@ -1034,7 +1030,9 @@ int btree_delete(invfs_volume *v, invfs_blkptr root, bt_key key,
         *new_root_out = root;
         return 0;
     }
-    r = dn.node;
+    if (dn.up.nptr > 1)
+        return bt_grow_root(v, &dn.up, gen, new_root_out);
+    r = dn.up.node;
     if (r.pba == 0) {
         r.flags = 0;
         *new_root_out = r;
