@@ -420,6 +420,7 @@ static int reconcile_cb(void *ctx_, const char *path, uint64_t ino,
         if (seg_extent_checked(v, pba, &plen) != 0 || plen == 0) continue;
         {
             uint64_t k, marked = 0;
+            pthread_mutex_lock(&v->bitmap_mu);
             for (k = 0; k < plen && pba + k < v->sb.total_blocks; k++)
                 if (!bit_get(v->bitmap, pba + k)) { marked++; bit_set(v->bitmap, pba + k); }
             if (marked) {
@@ -430,6 +431,7 @@ static int reconcile_cb(void *ctx_, const char *path, uint64_t ino,
                 *(int *)ctx_ += 0;      /* keep the signature honest */
                 g_reconciled += marked;
             }
+            pthread_mutex_unlock(&v->bitmap_mu);
         }
     }
     vol_ast_recipe_parsed_free(&ah, ents);

@@ -139,6 +139,7 @@ void invfs_cd_log(const char *fmt, ...)
 struct mirror_pend { invfs_volume *v; uint64_t off; uint32_t len; uint8_t *buf; };
 static struct mirror_pend g_mq[MIRROR_Q_MAX];
 static int g_mq_n;
+static pthread_mutex_t g_mq_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t mirror_now_ms(void)
 {
     struct timespec ts;
@@ -166,7 +167,7 @@ static int mirror_defer_on(void)
     if (r < 0) { const char *e = getenv("INVFS_MIRROR_DEFER"); r = (e && *e == '1'); }
     return r;
 }
-static int mirror_q_flush(invfs_volume *v)
+static int mirror_q_flush_locked(invfs_volume *v)
 {
     int i, keep = 0;
     for (i = 0; i < g_mq_n; i++) {
@@ -187,19 +188,27 @@ static int mirror_q_push(invfs_volume *v, uint64_t off, const uint8_t *buf,
                          uint32_t len)
 {
     uint8_t *c;
-    if (g_mq_n && g_mq[0].v != v)          /* do not mix volumes */
+    pthread_mutex_lock(&g_mq_mu);
+    if (g_mq_n && g_mq[0].v != v) {        /* do not mix volumes */
+        pthread_mutex_unlock(&g_mq_mu);
         return blkio_pwrite(&v->io2, off, buf, len);
-    if (g_mq_n == MIRROR_Q_MAX && mirror_q_flush(v) != 0)
+    }
+    if (g_mq_n == MIRROR_Q_MAX && mirror_q_flush_locked(v) != 0) {
+        pthread_mutex_unlock(&g_mq_mu);
         return -1;
+    }
     c = (uint8_t *)malloc(len);
-    if (!c)
+    if (!c) {
+        pthread_mutex_unlock(&g_mq_mu);
         return blkio_pwrite(&v->io2, off, buf, len);
+    }
     memcpy(c, buf, len);
     g_mq[g_mq_n].v = v;
     g_mq[g_mq_n].off = off;
     g_mq[g_mq_n].len = len;
     g_mq[g_mq_n].buf = c;
     g_mq_n++;
+    pthread_mutex_unlock(&g_mq_mu);
     return 0;
 }
 
@@ -797,18 +806,25 @@ static int vol_commit_mirror(invfs_volume *v)
      * 4 KiB written, nothing read). While the window is open dev1 is behind
      * and the DEVT below says so -- dev0/DEVT stay the authority, and
      * mirror_resync repairs dev1 from them if it falls further behind. */
+    pthread_mutex_lock(&g_mq_mu);
     if (g_mq_n) {
         if (!v->closing && mirror_defer_on() && mirror_window_ms() > 0 &&
-            mirror_now_ms() - g_mq_last_ms < mirror_window_ms())
+            mirror_now_ms() - g_mq_last_ms < mirror_window_ms()) {
+            pthread_mutex_unlock(&g_mq_mu);
             return 0;
-        if (mirror_q_flush(v) != 0)
+        }
+        if (mirror_q_flush_locked(v) != 0) {
+            pthread_mutex_unlock(&g_mq_mu);
             return -1;
+        }
         if (blkio_flush(&v->io2) != 0) {
+            pthread_mutex_unlock(&g_mq_mu);
             vol_io_error_latch(v, "metadata mirror barrier (dev1, deferred)");
             return -1;
         }
         g_mq_last_ms = mirror_now_ms();
     }
+    pthread_mutex_unlock(&g_mq_mu);
     if (0)
         return -1;
     if (v->st.resync_pending)
@@ -1373,6 +1389,10 @@ static invfs_volume *vol_open_inner(const char *path, int *err_out)
     cpack_locks_init(v);
     (void)pthread_mutex_init(&v->pba_warmup_mu, NULL);
     (void)pthread_mutex_init(&v->rt_root_mu, NULL);
+    (void)pthread_mutex_init(&v->bitmap_mu, NULL);
+    (void)pthread_mutex_init(&v->bm_flush_mu, NULL);
+    (void)pthread_mutex_init(&v->orph_mu, NULL);
+    (void)pthread_mutex_init(&v->fold_side_mu, NULL);
     (void)pthread_cond_init(&v->pba_warmup_cv, NULL);
     v->pba_warmup_started = 0;
     v->pba_warmup_done = 0;
@@ -1399,6 +1419,15 @@ static invfs_volume *vol_open_inner(const char *path, int *err_out)
             fprintf(stderr, "vol_open: %s: %s\n", real, blkio_strerror(rc));
             *err = -2;
             free(v->path);
+            pthread_rwlock_destroy(&v->meta_lock);
+            pthread_mutex_destroy(&v->rc_mu);
+            pthread_mutex_destroy(&v->rt_root_mu);
+            pthread_mutex_destroy(&v->bitmap_mu);
+            pthread_mutex_destroy(&v->bm_flush_mu);
+            pthread_mutex_destroy(&v->orph_mu);
+            pthread_mutex_destroy(&v->fold_side_mu);
+            pthread_mutex_destroy(&v->pba_warmup_mu);
+            pthread_cond_destroy(&v->pba_warmup_cv);
             heat_locks_destroy(v);
             cpack_locks_destroy(v);   /* WP-cpack-map-copy-out */
             free(v);
@@ -2021,6 +2050,7 @@ fail:
     io_close(&v->io);
     pthread_rwlock_destroy(&v->meta_lock);
     if (v->bitmap) free(v->bitmap);
+    free(v->bm_dirty);
     free(v->meta_mapper);
     free(v->meta_type_bitmap);
     /* WP126: the orphan collector's candidate set. Rebuilt from nothing on
@@ -2029,9 +2059,18 @@ fail:
      * (the unit and e2e drivers) would grow it without this. */
     free(v->orph.pba);
     free(v->orph.inlist);
+    free(v->fold_side_addrs);
     free(v->heat_tab);
     heat_locks_destroy(v);   /* WP-heat-table-concurrent-safe */
     cpack_locks_destroy(v);  /* WP-cpack-map-copy-out */
+    pthread_mutex_destroy(&v->rc_mu);
+    pthread_mutex_destroy(&v->rt_root_mu);
+    pthread_mutex_destroy(&v->bitmap_mu);
+    pthread_mutex_destroy(&v->bm_flush_mu);
+    pthread_mutex_destroy(&v->orph_mu);
+    pthread_mutex_destroy(&v->fold_side_mu);
+    pthread_mutex_destroy(&v->pba_warmup_mu);
+    pthread_cond_destroy(&v->pba_warmup_cv);
     free(v->pba_ref);
     free(v->tier);
     free(v->rawm);
@@ -2117,7 +2156,7 @@ void vol_close(invfs_volume *v)
        WP24-lite: a time-travel handle skips the whole block -- it never
        dirtied the device (vol_mark_dirty refuses), so there is nothing to
        flush and the CLEAN mark is not this view's to write. */
-    if (v->dirty) {
+    if (__atomic_load_n(&v->dirty, __ATOMIC_ACQUIRE)) {
         /* Compact the delta before the final barrier.
          *
          * The fold triggers (64 MiB of payload / 262144 records / oldest
@@ -2210,9 +2249,15 @@ void vol_close(invfs_volume *v)
     free(v->tz);
     free(v->bz);
     free(v->bitmap);
+    free(v->bm_dirty);
     free(v->meta_mapper);
+    free(v->fold_side_addrs);
     /* Now nothing can reach base_root or the warmup state again. */
     pthread_mutex_destroy(&v->rt_root_mu);
+    pthread_mutex_destroy(&v->bitmap_mu);
+    pthread_mutex_destroy(&v->bm_flush_mu);
+    pthread_mutex_destroy(&v->orph_mu);
+    pthread_mutex_destroy(&v->fold_side_mu);
     pthread_mutex_destroy(&v->pba_warmup_mu);
     pthread_cond_destroy(&v->pba_warmup_cv);
     heat_locks_destroy(v);   /* WP-heat-table-concurrent-safe */
@@ -2291,8 +2336,7 @@ int vol_write_sb(invfs_volume *v)
 {
     INVFS_PERF_ADD(PERF_SB_WRITES, 1);
     v->sb.checksum = invfs_crc32c(&v->sb, offsetof(invfs_superblock, checksum));
-    if (io_seek(&v->io, 0) != 0 ||
-        io_write(&v->io, &v->sb, sizeof(v->sb)) != 0)
+    if (io_pwrite(&v->io, 0, &v->sb, sizeof(v->sb)) != 0)
         return -1;
     return 0;
 }
@@ -2459,8 +2503,9 @@ int vol_sync(invfs_volume *v)
 static int pba_ref_owners_dbg(invfs_volume *v, uint64_t pba);
 #endif
 
-uint64_t alloc_blocks(invfs_volume *v, uint64_t zone_start, uint64_t zone_len,
-                             uint64_t n, int use_reserve, int type)
+static uint64_t alloc_blocks_locked(invfs_volume *v, uint64_t zone_start,
+                                    uint64_t zone_len, uint64_t n,
+                                    int use_reserve, int type)
 {
     uint64_t zone_end = zone_start + zone_len;
     uint64_t i, count = 0, start = 0;
@@ -2588,6 +2633,18 @@ uint64_t alloc_blocks(invfs_volume *v, uint64_t zone_start, uint64_t zone_len,
     return 0;  /* ENOSPC */
 }
 
+uint64_t alloc_blocks(invfs_volume *v, uint64_t zone_start, uint64_t zone_len,
+                      uint64_t n, int use_reserve, int type)
+{
+    uint64_t pba;
+    if (!v)
+        return 0;
+    pthread_mutex_lock(&v->bitmap_mu);
+    pba = alloc_blocks_locked(v, zone_start, zone_len, n, use_reserve, type);
+    pthread_mutex_unlock(&v->bitmap_mu);
+    return pba;
+}
+
 /* WP-DZ: allocate `nblocks` for RAW-class content out of the shared free
  * pool. The zone fields of the superblock are ADVISORY POLICY, not hard
  * regions: the raw extent is the preferred home of raw-class content (and
@@ -2645,7 +2702,7 @@ uint64_t alloc_raw_or_shadow(invfs_volume *v, uint64_t nblocks, int *zone_out)
  * v0.3.0+: mapper table is pre-allocated at mkfs; just find a free slot.
  * size_class: 0=64KB, 1=128KB, 2=256KB... up to 15=2GB
  * Returns mapper entry index (0 on error). */
-uint64_t alloc_meta_extent(invfs_volume *v, uint8_t size_class)
+static uint64_t alloc_meta_extent_locked(invfs_volume *v, uint8_t size_class)
 {
     uint64_t extent_size = 65536ULL << size_class;
     uint64_t nblocks = extent_size / INVFS_BLOCK_SIZE;
@@ -2686,9 +2743,21 @@ uint64_t alloc_meta_extent(invfs_volume *v, uint8_t size_class)
     return idx + 1;  /* 1-based index for callers */
 }
 
+uint64_t alloc_meta_extent(invfs_volume *v, uint8_t size_class)
+{
+    uint64_t idx;
+    if (!v)
+        return 0;
+    pthread_mutex_lock(&v->bitmap_mu);
+    idx = alloc_meta_extent_locked(v, size_class);
+    pthread_mutex_unlock(&v->bitmap_mu);
+    return idx;
+}
+
 /* WP30: try to extend the active extent in-place if physically adjacent
  * run is free. Returns 1 if extended, 0 if not possible, -1 on error. */
-int extend_meta_extent(invfs_volume *v, uint64_t extent_idx, uint8_t new_size_class)
+static int extend_meta_extent_locked(invfs_volume *v, uint64_t extent_idx,
+                                     uint8_t new_size_class)
 {
     uint64_t old_entry, old_pba, old_size;
     uint8_t old_class;
@@ -2757,6 +2826,17 @@ int extend_meta_extent(invfs_volume *v, uint64_t extent_idx, uint8_t new_size_cl
         }
     }
     return 0;  /* Adjacent run not free */
+}
+
+int extend_meta_extent(invfs_volume *v, uint64_t extent_idx, uint8_t new_size_class)
+{
+    int rc;
+    if (!v)
+        return 0;
+    pthread_mutex_lock(&v->bitmap_mu);
+    rc = extend_meta_extent_locked(v, extent_idx, new_size_class);
+    pthread_mutex_unlock(&v->bitmap_mu);
+    return rc;
 }
 
 
@@ -4068,60 +4148,39 @@ void vol_punch_holes(invfs_volume *v)
         vol_punch_run(v, end - run, run);
 }
 
-void vol_free_blocks(invfs_volume *v, uint64_t pba, uint64_t nblocks)
+void vol_free_blocks_locked(invfs_volume *v, uint64_t pba, uint64_t nblocks)
 {
     uint64_t i;
-    uint64_t end = pba + nblocks;
+    uint64_t end;
+    if (!v)
+        return;
+    end = pba + nblocks;
     if (end > v->sb.total_blocks)
         end = v->sb.total_blocks;
-    /* WP96: the  save point's DATA pin, the one and only hold a  volume
-     * has (WP21's coarse checkpoint and its retention registry went with the
-     * v2 metadata machinery). It keys on the on-disk pin (v->spn_armed,
-     * loaded at open) rather than on this session having armed anything: the
-     * sweep that armed the window is not the only writer on the volume, and a
-     * FUSE write's retire path, a delete, or a later
-     * process' sweep must all see the hold. Sitting HERE rather than at the
-     * publishers that replace recipes is the point -- vol_free_recipe_
-     * blocks has four  call sites and the drain frees directly, and a
-     * missing one is exactly the silent corruption this refuses: a rollback
-     * republishing a recipe over a block somebody else now owns. The blocks
-     * stay ALLOCATED (that is what bars reuse) and the next save-point
-     * capture's reclaim pass gives them back once no live recipe names
-     * them, so the hold costs one generation, not the volume. */
-    if (!v->retain_release && spt0_block_pinned(v, pba, end - pba))
+    /* WP96: check retention pin without re-acquiring bitmap_mu */
+    if (!v->retain_release && spt0_block_pinned_locked(v, pba, end - pba))
         return;
-    /* WP96, continued: the per-block split of that run.
-     * PER BLOCK, not per run. A held block must not hold its neighbours: the
-     * reclaim pass can only discharge the PIN's own debt (it walks the
-     * previous mark set), so a block that is unpinned but got dragged along by
-     * a pinned neighbour is in NO mark set and NOTHING will ever free it. That
-     * is a structural leak, so the run is split and only the unpinned parts
-     * are freed; the pinned blocks stay ALLOCATED (that is what bars their
-     * reuse) and the next save-point capture's reclaim pass gives them back
-     * once no live recipe names them, so the hold costs one generation, not
-     * the volume.
-     *
-     * HONEST SCOPE: on today's publishers (whole recipe extents, all-or-
-     * nothing) this split changes no measured behaviour -- the four free-path
-     * suites and the 8-sweep pin-cost run are identical with and without it.
-     * It is HARDENING against a mixed-extent free, not a measured fix; the
-     * measured leak in this WP was spn_reclaim's (src/core/vol_spt0.c), whose
-     * own "N blocks reclaimed" log line is what hid it. Keeping it costs one
-     * bitmap probe per block on the rare path where a run IS pinned, and it
-     * keeps the invariant local to the one choke point: "a block is freed iff
-     * no live save point names it". */
-    if (v->retain_release || !spt0_block_pinned(v, pba, end - pba)) {
+    if (v->retain_release || !spt0_block_pinned_locked(v, pba, end - pba)) {
         vol_free_run(v, pba, end - pba);
         return;
     }
     {
         uint64_t run = 0;
         for (i = pba; i < end; i++) {
-            if (!spt0_block_pinned(v, i, 1)) { run++; continue; }
+            if (!spt0_block_pinned_locked(v, i, 1)) { run++; continue; }
             if (run) { vol_free_run(v, i - run, run); run = 0; }
         }
         if (run) vol_free_run(v, end - run, run);
     }
+}
+
+void vol_free_blocks(invfs_volume *v, uint64_t pba, uint64_t nblocks)
+{
+    if (!v)
+        return;
+    pthread_mutex_lock(&v->bitmap_mu);
+    vol_free_blocks_locked(v, pba, nblocks);
+    pthread_mutex_unlock(&v->bitmap_mu);
 }
 
 
@@ -4139,10 +4198,12 @@ int vol_zone_free(invfs_volume *v, uint64_t *raw_free, uint64_t *raw_total,
                   uint64_t *shadow_free, uint64_t *shadow_total)
 {
     if (!v) return -1;
+    pthread_mutex_lock(&v->bitmap_mu);
     if (raw_free)    *raw_free = v->raw_free;
     if (raw_total)   *raw_total = v->sb.raw_zone_blocks;
     if (shadow_free) *shadow_free = v->shadow_free;
     if (shadow_total) *shadow_total = v->sb.shadow_zone_blocks;
+    pthread_mutex_unlock(&v->bitmap_mu);
     return 0;
 }
 
@@ -4183,6 +4244,7 @@ static uint64_t zone_count_free(invfs_volume *v, uint64_t start, uint64_t len)
 
 void alloc_state_reset(invfs_volume *v)
 {
+    pthread_mutex_lock(&v->bitmap_mu);
     v->raw_cursor    = v->sb.raw_zone_start;
     v->shadow_cursor = v->sb.shadow_zone_start;
     v->raw_free    = zone_count_free(v, v->sb.raw_zone_start,
@@ -4228,6 +4290,26 @@ void alloc_state_reset(invfs_volume *v)
                     (unsigned long long)v->shadow_free, (unsigned long long)v->sb.shadow_zone_blocks);
                   fclose(df); }
     }
+    pthread_mutex_unlock(&v->bitmap_mu);
+}
+
+void vol_bg_abort(invfs_volume *v)
+{
+    if (v)
+        __atomic_store_n(&v->bg_abort, 1, __ATOMIC_RELEASE);
+}
+
+void vol_bg_abort_clear(invfs_volume *v)
+{
+    if (v)
+        __atomic_store_n(&v->bg_abort, 0, __ATOMIC_RELEASE);
+}
+
+int vol_fold_is_active(const invfs_volume *v)
+{
+    if (!v)
+        return 0;
+    return __atomic_load_n(&v->fold_active, __ATOMIC_ACQUIRE) != 0;
 }
 
 void vol_mem_stats(invfs_volume *v, invfs_mem_stats *out)
@@ -4239,10 +4321,12 @@ void vol_mem_stats(invfs_volume *v, invfs_mem_stats *out)
         *out = st;
         return;
     }
+    pthread_mutex_lock(&v->bitmap_mu);
     if (v->bitmap)
         st.bitmap_bytes += (size_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
     if (v->bm_dirty)
         st.bitmap_bytes += (size_t)v->bm_dirty_cap;
+    pthread_mutex_unlock(&v->bitmap_mu);
     if (v->spn_bitmap)
         st.bitmap_bytes += (size_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
     if (v->seal_dirty)

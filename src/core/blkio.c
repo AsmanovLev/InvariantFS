@@ -646,8 +646,8 @@ int blkio_pwrite(blkio *io, uint64_t off, const void *buf, size_t len)
      *
      * Every byte that reaches the descriptor passes through here, so this is
      * the only place the accumulator sees the real traffic. */
-    io->dirty_bytes   += len;
-    io->last_write_ms  = pf_now_ms();
+    __atomic_add_fetch(&io->dirty_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->last_write_ms, pf_now_ms(), __ATOMIC_RELAXED);
     int rc;
 
     if (len == 0) return 0;
@@ -965,13 +965,13 @@ static int pf_should_flush(blkio *io)
 {
     uint64_t now, dirty, last;
 
-    if (io->force_flush) return 1;
+    if (__atomic_load_n(&io->force_flush, __ATOMIC_RELAXED)) return 1;
     if (io->commit_bytes == 0 && io->commit_ms == 0 && io->idle_ms == 0)
         return 1;                             /* strict: unchanged behaviour */
 
     now   = pf_now_ms();
     dirty = __atomic_load_n(&io->dirty_bytes, __ATOMIC_RELAXED);
-    last  = io->last_write_ms;
+    last  = __atomic_load_n(&io->last_write_ms, __ATOMIC_RELAXED);
 
     if (io->commit_bytes && dirty >= io->commit_bytes) return 1;
     if (io->commit_ms    && now - last >= io->commit_ms) return 1;
@@ -1011,7 +1011,7 @@ int blkio_flush(blkio *io)
      * leaving it alone keeps the volume honestly owing durability and the next
      * trigger -- or vol_close -- pays it. */
     if (fd_ok && !pf_should_flush(io)) {
-        io->last_write_ms = pf_now_ms();
+        __atomic_store_n(&io->last_write_ms, pf_now_ms(), __ATOMIC_RELAXED);
         INVFS_PERF_ADD(PERF_FSYNC_DEFERRED, 1);
         return 0;
     }
@@ -1040,9 +1040,9 @@ int blkio_flush(blkio *io)
 
     /* The window is satisfied: reset the accumulators and clear any forced
      * flush so the next window is measured from here. */
-    io->dirty_bytes   = 0;
-    io->last_write_ms = pf_now_ms();
-    io->force_flush   = 0;
+    __atomic_store_n(&io->dirty_bytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->last_write_ms, pf_now_ms(), __ATOMIC_RELAXED);
+    __atomic_store_n(&io->force_flush, 0, __ATOMIC_RELAXED);
 
     pthread_mutex_lock(&g_gc_lock);
     gc_store(&io->flush_busy, 0);

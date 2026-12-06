@@ -85,12 +85,12 @@ int vol_mark_dirty(invfs_volume *v)
                     "dev0 for read-write.\n");
         return -1;
     }
-    if (v->dirty) return 0;
+    if (__atomic_load_n(&v->dirty, __ATOMIC_ACQUIRE)) return 0;
     v->sb.state = INVFS_STATE_DIRTY;
     if (vol_write_sb(v) != 0) {
         return -1;
     }
-    v->dirty = 1;
+    __atomic_store_n(&v->dirty, 1, __ATOMIC_RELEASE);
     return 0;
 }
 

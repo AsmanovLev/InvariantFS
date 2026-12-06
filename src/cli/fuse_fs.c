@@ -42,6 +42,48 @@ static inline double fuse_now_sec(void)
 
 static invfs_volume *g_vol;
 static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_fold_tid;
+static int g_fold_thread_started = 0;
+static pthread_mutex_t g_fold_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_fold_cv = PTHREAD_COND_INITIALIZER;
+
+static void fuse_fold_unlock_cb(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_unlock(&g_io_lock);
+}
+
+static void fuse_fold_lock_cb(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g_io_lock);
+}
+
+static const vol_fold_lock_ops g_fuse_fold_lock_ops = {
+    fuse_fold_unlock_cb,
+    fuse_fold_lock_cb,
+    NULL
+};
+
+static void fuse_fold_wake(void)
+{
+    pthread_mutex_lock(&g_fold_mu);
+    pthread_cond_broadcast(&g_fold_cv);
+    pthread_mutex_unlock(&g_fold_mu);
+}
+
+static void fuse_fold_stop_and_join(void)
+{
+    if (!g_fold_thread_started)
+        return;
+    if (g_vol)
+        vol_bg_abort(g_vol);
+    fuse_fold_wake();
+    pthread_join(g_fold_tid, NULL);
+    g_fold_thread_started = 0;
+    if (g_vol)
+        vol_bg_abort_clear(g_vol);
+}
 static int g_mem_trace;
 static const char *g_mem_trace_path;
 static volatile sig_atomic_t g_mem_trace_now = 0;
@@ -3083,6 +3125,57 @@ static void invf_sweep_worker(int full_pass)
     free(ids);
 }
 
+static void *fuse_fold_thread(void *arg)
+{
+    uint64_t backoff_s = 0;
+    struct timespec next_try = {0, 0};
+    (void)arg;
+
+    for (;;) {
+        struct timespec now, wait_until;
+        pthread_mutex_lock(&g_fold_mu);
+        if (g_shutdown) {
+            pthread_mutex_unlock(&g_fold_mu);
+            break;
+        }
+        clock_gettime(CLOCK_REALTIME, &now);
+        wait_until = now;
+        wait_until.tv_sec += 5;
+        pthread_cond_timedwait(&g_fold_cv, &g_fold_mu, &wait_until);
+        pthread_mutex_unlock(&g_fold_mu);
+        if (g_shutdown)
+            break;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (backoff_s > 0 && now.tv_sec < next_try.tv_sec)
+            continue;
+
+        pthread_mutex_lock(&g_io_lock);
+        if (g_vol && !g_shutdown &&
+            vol_write_enabled(g_vol) && !vol_io_latched(g_vol) &&
+            vol_fold_needed(g_vol) == 1) {
+            uint64_t bytes = 0, recs = 0, tb = 0, tr = 0;
+            int urgent = 0;
+            vol_delta_stats(g_vol, &recs, NULL, &bytes);
+            vol_fold_trigger(&tb, &tr, NULL);
+            if ((tb && bytes >= 2 * tb) || (tr && recs >= 2 * tr))
+                urgent = 1;
+            if (!fg_write_live() || urgent) {
+                int frc = vol_fold_request_mt(g_vol, &g_fuse_fold_lock_ops);
+                if (frc == 1) {
+                    backoff_s = 0;
+                } else if (frc < 0 && !g_shutdown) {
+                    backoff_s = backoff_s ? (backoff_s * 2 > 3600 ? 3600 : backoff_s * 2) : 60;
+                    clock_gettime(CLOCK_MONOTONIC, &next_try);
+                    next_try.tv_sec += (time_t)backoff_s;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_io_lock);
+    }
+    return NULL;
+}
+
 static void *fuse_sweep_thread(void *arg)
 {
     (void)arg;
@@ -3228,6 +3321,8 @@ static void *fuse_sweep_thread(void *arg)
                 vol_tz_flush(g_vol);
                 vol_flush(g_vol);
                 table_stage_flush_locked();
+                if (vol_fold_needed(g_vol) == 1)
+                    fuse_fold_wake();
             }
             pthread_mutex_unlock(&g_io_lock);
         }
@@ -4437,6 +4532,7 @@ static void invf_destroy(void *private_data)
 {
     (void)private_data;
     g_shutdown = 1;
+    fuse_fold_stop_and_join();
     pthread_mutex_lock(&g_io_lock);
     if (g_vol) {
         vol_close(g_vol);   /* flush + journal compact + sb CLEAN */
@@ -5468,6 +5564,13 @@ int main(int argc, char *argv[])
                 if (g_vol) { g_shutdown = 1; vol_close(g_vol); g_vol = NULL; }
                 return 1;
             }
+            if (pthread_create(&g_fold_tid, NULL, fuse_fold_thread, NULL) == 0) {
+                g_fold_thread_started = 1;
+            } else {
+                fprintf(stderr,
+                        "invf: WARNING: cannot start the background fold "
+                        "thread; metadata delta will fold only on sweep/unmount.\n");
+            }
         }
 
         /* WP17: multithreaded loop. When this was written the claim was that
@@ -5496,6 +5599,7 @@ int main(int argc, char *argv[])
         /* fallback: if .destroy never ran (early failure), still close */
         if (g_vol) {
             g_shutdown = 1;
+            fuse_fold_stop_and_join();
             vol_close(g_vol);
             g_vol = NULL;
         }

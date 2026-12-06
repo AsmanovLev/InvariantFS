@@ -378,33 +378,144 @@ void fold_reclaim_hook(invfs_volume *v, invfs_blkptr old_root,
      * old_root the diff has nothing safe to free, and the collector --
      * which keeps the union of both slots -- reclaims those pages the
      * next time a root is published and neither slot names them. */
-    if (old_root.pba != 0 &&
-        (old_root.pba == v->rt.root_slot[0] ||
-         old_root.pba == v->rt.root_slot[1])) {
+    {
+        uint64_t slot0, slot1;
+        invfs_blkptr pinned;
+        pthread_mutex_lock(&v->rt_root_mu);
+        slot0 = v->rt.root_slot[0];
+        slot1 = v->rt.root_slot[1];
+        pinned = v->pinned_root;
+        pthread_mutex_unlock(&v->rt_root_mu);
+        if (old_root.pba != 0 &&
+            (old_root.pba == slot0 || old_root.pba == slot1)) {
+            if (!__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+                (void)vol_reclaim_orphans(v, NULL);
+            return;
+        }
+        if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+            return;
+        (void)vol_reclaim_mark_and_free(v, old_root, new_root, pinned);
+    }
+    if (!__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
         (void)vol_reclaim_orphans(v, NULL);
+}
+
+void vol_fold_side_note(invfs_volume *v,
+                        const uint8_t addr[INVFS_RECIPE_ADDR_LEN])
+{
+    size_t i;
+    if (!v || !addr)
+        return;
+    pthread_mutex_lock(&v->fold_side_mu);
+    if (!v->fold_side_active) {
+        pthread_mutex_unlock(&v->fold_side_mu);
         return;
     }
-    /* reachability diff: free base pages in old_root not reachable from
-     * new_root or the pinned save-point root */
-    (void)vol_reclaim_mark_and_free(v, old_root, new_root, v->pinned_root);
-    /* WP121: the diff above is one generation wide, so every root abandoned
-     * by an earlier publish stays allocated forever. The collector is what
-     * actually reclaims them; it is gated on INVFS_RECLAIM_ORPHANS=1 and is
-     * a no-op otherwise.
-     *
-     * WP126: this is the call site that made the collector unusable on a
-     * live root. It runs on EVERY fold, and WP121's collector cost one
-     * block read per allocated block per call (48,732 on a 1 GB Silesia
-     * volume), so the cost of a fold was proportional to the size of the
-     * volume. The collector it reaches now is ONE bounded incremental
-     * pass: at most a hard-capped slice of the one-pass seed scan (and
-     * only until that scan has wrapped, once per open), plus one read per
-     * known base page, plus the two RT30 tree walks -- and the tree walks
-     * are paid only on a call that actually found something freeable. All
-     * three terms are functions of the METADATA. The offline sweep drains
-     * the same collector to settlement (vol_reclaim_orphans_full), which
-     * is why this being bounded costs the sweep no compression. */
-    (void)vol_reclaim_orphans(v, NULL);
+    for (i = 0; i < v->fold_side_n; i++) {
+        if (memcmp(v->fold_side_addrs[i], addr, INVFS_RECIPE_ADDR_LEN) == 0) {
+            pthread_mutex_unlock(&v->fold_side_mu);
+            return;
+        }
+    }
+    if (v->fold_side_n == v->fold_side_cap) {
+        size_t nc = v->fold_side_cap ? v->fold_side_cap * 2 : 64;
+        uint8_t (*na)[INVFS_RECIPE_ADDR_LEN] = (uint8_t (*)[INVFS_RECIPE_ADDR_LEN])
+            realloc(v->fold_side_addrs, nc * sizeof *na);
+        if (!na) {
+            pthread_mutex_unlock(&v->fold_side_mu);
+            return;
+        }
+        v->fold_side_addrs = na;
+        v->fold_side_cap = nc;
+    }
+    memcpy(v->fold_side_addrs[v->fold_side_n++], addr, INVFS_RECIPE_ADDR_LEN);
+    pthread_mutex_unlock(&v->fold_side_mu);
+}
+
+static void fold_side_start(invfs_volume *v)
+{
+    pthread_mutex_lock(&v->fold_side_mu);
+    v->fold_side_n = 0;
+    v->fold_side_active = 1;
+    pthread_mutex_unlock(&v->fold_side_mu);
+}
+
+static void fold_side_stop(invfs_volume *v)
+{
+    pthread_mutex_lock(&v->fold_side_mu);
+    v->fold_side_active = 0;
+    v->fold_side_n = 0;
+    pthread_mutex_unlock(&v->fold_side_mu);
+}
+
+/* Rebase any 0x04 recipes written concurrently during unlocked verify onto
+ * `root_io` and ensure `root_io->gen` strictly exceeds the live root's gen. */
+static int fold_side_replay(invfs_volume *v, invfs_blkptr *root_io)
+{
+    invfs_blkptr cur_root = {0}, nr;
+    uint8_t (*addrs)[INVFS_RECIPE_ADDR_LEN] = NULL;
+    size_t n = 0, i;
+    uint64_t target_gen;
+    int dirty = 0;
+
+    pthread_mutex_lock(&v->fold_side_mu);
+    v->fold_side_active = 0;
+    n = v->fold_side_n;
+    if (n > 0 && v->fold_side_addrs) {
+        addrs = malloc(n * sizeof *addrs);
+        if (!addrs) {
+            v->fold_side_n = 0;
+            pthread_mutex_unlock(&v->fold_side_mu);
+            return -1;
+        }
+        memcpy(addrs, v->fold_side_addrs, n * sizeof *addrs);
+    }
+    v->fold_side_n = 0;
+    pthread_mutex_unlock(&v->fold_side_mu);
+
+    if (vol_base_root(v, &cur_root) != 0) {
+        free(addrs);
+        return -1;
+    }
+    target_gen = (cur_root.pba ? cur_root.gen : 0) + 1;
+    if (target_gen <= root_io->gen)
+        target_gen = root_io->gen + 1;
+
+    for (i = 0; i < n; i++) {
+        uint8_t *blob = NULL;
+        size_t blen = 0;
+        if (vol_recipe_load(v, addrs[i], &blob, &blen) != 0 || !blob) {
+            free(blob);
+            free(addrs);
+            return -1;
+        }
+        nr = *root_io;
+        if (vol_recipe_upsert_into(v, &nr, target_gen, addrs[i],
+                                   blob, blen) != 0) {
+            free(blob);
+            free(addrs);
+            return -1;
+        }
+        free(blob);
+        *root_io = nr;
+        target_gen = root_io->gen + 1;
+        dirty = 1;
+    }
+    free(addrs);
+
+    if (cur_root.pba && root_io->gen <= cur_root.gen) {
+        if (btree_restamp_root_gen(v, *root_io, cur_root.gen + 1, &nr) != 0)
+            return -1;
+        *root_io = nr;
+        dirty = 1;
+    }
+    if (dirty) {
+        if (vol_bitmap_flush(v) != 0)
+            return -1;
+        if (vmux_barrier(v, "fold side recipes") < 0)
+            return -1;
+    }
+    return 0;
 }
 
 /* Reset the recent tier to empty: an empty index and RT30 no longer naming a
@@ -523,15 +634,93 @@ static int fold_merge_cb(void *ctx, bt_key k, bt_val v)
  * ordering is not a style choice: publishing the root before resetting the
  * delta is what makes a crash in between replayable (re-applying an absolute
  * record is idempotent), and resetting the delta first would lose it. */
+static int fold_finish_tree(invfs_volume *v, invfs_blkptr old_root,
+                            invfs_blkptr root, const vol_fold_lock_ops *ops)
+{
+    uint64_t old_delta_pba;
+    int failed_reset = 0;
+
+    if (vol_bitmap_flush(v) != 0)
+        return -1;
+    if (vmux_barrier(v, "fold base pages") < 0)
+        return -1;
+    fold_cache_invalidate(v);
+
+    if (ops && ops->unlock) {
+        fold_side_start(v);
+        ops->unlock(ops->ctx);
+    }
+    {
+        bt_stat st;
+        bt_quarantine q;
+        char verr[256];
+        int vrc;
+        memset(&st, 0, sizeof st);
+        memset(&q, 0, sizeof q);
+        verr[0] = 0;
+        vrc = btree_check_tolerant(v, root, &st, &q, verr, sizeof verr);
+        if (ops && ops->lock)
+            ops->lock(ops->ctx);
+        if (vrc != 0 || q.bad_pages > 0 || q.qfull ||
+            __atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE)) {
+            fold_side_stop(v);
+            if (!__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE)) {
+                fprintf(stderr,
+                        "fold: REFUSING publish: the merged tree has %llu "
+                        "unreadable page(s)%s%s -- keeping the old root, "
+                        "volume unchanged\n",
+                        (unsigned long long)q.bad_pages,
+                        q.qfull ? " (quarantine incomplete)" : "",
+                        verr[0] ? ": " : "");
+                if (verr[0])
+                    fprintf(stderr, "fold: walk error: %s\n", verr);
+            }
+            return -1;
+        }
+    }
+
+    if (ops && ops->unlock) {
+        if (fold_side_replay(v, &root) != 0) {
+            fprintf(stderr, "fold: FAILED rebasing concurrent 0x04 recipes\n");
+            return -1;
+        }
+    }
+
+    if (mbuf_root_publish(v, root.pba, root.gen) != 0) {
+        fprintf(stderr, "fold: FAILED publishing the new root\n");
+        return -1;
+    }
+#ifndef _WIN32
+    if (fold_abort_at("published")) {
+        vmux_barrier(v, "fold abort published");
+        kill(getpid(), SIGKILL);
+    }
+#endif
+    /* Reset the delta only after the new base is durable and named. */
+    old_delta_pba = v->rt.delta_pba;
+    vol_delta_lock();
+    if (fold_delta_reset(v) != 0)
+        failed_reset = 1;
+    (void)vol_reclaim_delta_segments(v, old_delta_pba, 0);
+    vol_delta_unlock();
+
+    (void)vol_reclaim_bump_epoch();
+    if (ops && ops->unlock)
+        ops->unlock(ops->ctx);
+    fold_reclaim_hook(v, old_root, root);
+    if (ops && ops->lock)
+        ops->lock(ops->ctx);
+    return failed_reset ? -1 : 0;
+}
+
 static int fold_bulk_complete(invfs_volume *v, fold_list *l,
-                              invfs_blkptr old_root)
+                              invfs_blkptr old_root,
+                              const vol_fold_lock_ops *ops)
 {
     fold_merge m;
     btree_bulk *b;
     invfs_blkptr root;
     uint64_t gen = old_root.pba ? old_root.gen + 1 : 1;
-    uint64_t old_delta_pba;
-    int failed_reset = 0;
 
     b = btree_bulk_new(v, gen);
     if (!b)
@@ -556,65 +745,15 @@ static int fold_bulk_complete(invfs_volume *v, fold_list *l,
     }
     btree_bulk_free(b);
 
-    if (vol_bitmap_flush(v) != 0)
-        return -1;
-    if (vmux_barrier(v, "fold base pages") < 0)
-        return -1;
-    fold_cache_invalidate(v);
-    {
-        bt_stat st;
-        bt_quarantine q;
-        char verr[256];
-        memset(&st, 0, sizeof st);
-        memset(&q, 0, sizeof q);
-        if (btree_check_tolerant(v, root, &st, &q, verr,
-                                 sizeof verr) != 0 ||
-            q.bad_pages > 0 || q.qfull) {
-            fprintf(stderr,
-                    "fold: REFUSING publish: the merged tree has %llu "
-                    "unreadable page(s)%s%s -- keeping the old root, "
-                    "volume unchanged\n",
-                    (unsigned long long)q.bad_pages,
-                    q.qfull ? " (quarantine incomplete)" : "",
-                    verr[0] ? ": " : "");
-            if (verr[0])
-                fprintf(stderr, "fold: walk error: %s\n", verr);
-            return -1;
-        }
-    }
-    if (mbuf_root_publish(v, root.pba, root.gen) != 0)
-        return -1;
-#ifndef _WIN32
-    if (fold_abort_at("published")) {
-        vmux_barrier(v, "fold abort published");
-        kill(getpid(), SIGKILL);
-    }
-#endif
-    /* Reset the delta only after the new base is durable and named. A failure
-     * here leaves base and delta both carrying the keys, which replay
-     * resolves idempotently (see fold_delta_reset's callers). */
-    old_delta_pba = v->rt.delta_pba;
-    vol_delta_lock();
-    if (fold_delta_reset(v) != 0)
-        failed_reset = 1;
-    (void)vol_reclaim_delta_segments(v, old_delta_pba, 0);
-    vol_delta_unlock();
-    (void)vol_reclaim_bump_epoch();
-    fold_reclaim_hook(v, old_root, root);
-    return failed_reset ? -1 : 0;
+    return fold_finish_tree(v, old_root, root, ops);
 }
 
-/* The measured wrapper. The fold body below is unchanged; this exists so the
- * fold's duration and its worst case are OBSERVABLE wherever a fold is called
- * from -- vol_close, the FUSE drain, fsck, the tests -- instead of only at the
- * one call site somebody remembered to instrument. On the FUSE path the caller
- * holds g_io_lock across it, so this number is the foreground's worst wait. */
-static int vol_fold_impl(invfs_volume *v);
+static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops);
 
 int vol_fold(invfs_volume *v)
 {
     uint64_t t0 = INVFS_PERF_NOW_NS();
-    int rc = vol_fold_impl(v);
+    int rc = vol_fold_impl_mt(v, NULL);
     uint64_t d = INVFS_PERF_NOW_NS() - t0;
 
     INVFS_PERF_ADD(PERF_FOLD_CALLS, 1);
@@ -623,14 +762,14 @@ int vol_fold(invfs_volume *v)
     return rc;
 }
 
-static int vol_fold_impl(invfs_volume *v)
+static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
 {
     fold_list list;
     invfs_blkptr old_root, root, nr;
     bt_key key;
     bt_val val;
     size_t i;
-    int rc = 0, failed_reset = 0;
+    int rc = 0;
 
     if (!v)
         return -1;
@@ -671,7 +810,7 @@ static int vol_fold_impl(invfs_volume *v)
 
     if (fold_bulk_on()) {
         fprintf(stderr, "fold: bulk path, %zu record(s)\n", list.n);
-        rc = fold_bulk_complete(v, &list, old_root);
+        rc = fold_bulk_complete(v, &list, old_root, ops);
         fold_list_free(&list);
         return rc;
     }
@@ -709,9 +848,6 @@ static int vol_fold_impl(invfs_volume *v)
         }
     }
     if (rc != 0) {
-        /* Pre-publish failure: RT30 still names old_root and the delta is
-         * intact, so the volume is exactly pre-fold. The pages written so
-         * far leak (WP-M15 reclaims nothing yet). */
         fprintf(stderr, "fold: FAILED applying records at #%zu of %zu "
                         "(btree upsert/delete)\n", i, list.n);
         fold_list_free(&list);
@@ -724,7 +860,6 @@ static int vol_fold_impl(invfs_volume *v)
         uint8_t page[INVFS_BLOCK_SIZE];
         uint64_t gen = old_root.pba ? old_root.gen + 1 : 1;
         uint64_t pba = mbuf_alloc(v, gen);
-        /* WP126: the emptied-tree root is a base page like any other. */
         btree_orphan_note_alloc(v, pba);
         if (!pba) {
             fold_list_free(&list);
@@ -739,99 +874,9 @@ static int vol_fold_impl(invfs_volume *v)
         mbuf_ptr_set(&root, pba, page, INVFS_BP_LEAF | INVFS_BP_ROOT);
     }
 
-    /* (2) durability + atomic publish: bitmap, then COW pages, then RT30 with
-     * a bumped seq. mbuf_root_publish refuses a torn/gen-mismatched root. */
-    if (vol_bitmap_flush(v) != 0) {
-        fold_list_free(&list);
-        return -1;
-    }
-    if (vmux_barrier(v, "fold base pages") < 0) {
-        fold_list_free(&list);
-        return -1;
-    }
-    /* WP-leg3 (2/2): verify-after-durable-before-named. The merge wrote COW
-     * pages and the barrier made them durable; the walk below must see
-     * DEVICE bytes, not our own page cache -- after a hot pass every page
-     * it would check is cached good, including ones the device just tore
-     * (drop_writes discards below the cache, and mbuf has no userspace
-     * cache to defeat, so the page cache is the only layer in the way).
-     * The invalidate drops the clean pages and the walk re-faults from the
-     * device: any unreadable page aborts the publish and the old root stays
-     * live -- a loud refusal with zero loss, never a torn tree. Refusing
-     * here is strictly safer than refusing before the barrier: the retired
-     * pages are already durable orphans the orphan collector reclaims, not
-     * dirty cache at the mercy of crash timing. The walk is one read pass
-     * over what this fold just wrote plus the shared spine, bounded like
-     * any fsck walk, and folds are threshold-gated. */
-    fold_cache_invalidate(v);
-    {
-        bt_stat st;
-        bt_quarantine q;
-        char verr[256];
-        memset(&st, 0, sizeof st);
-        memset(&q, 0, sizeof q);
-        if (btree_check_tolerant(v, root, &st, &q, verr,
-                                 sizeof verr) != 0 ||
-            q.bad_pages > 0 || q.qfull) {
-            fprintf(stderr,
-                    "fold: REFUSING publish: the merged tree has %llu "
-                    "unreadable page(s)%s%s -- keeping the old root, "
-                    "volume unchanged\n",
-                    (unsigned long long)q.bad_pages,
-                    q.qfull ? " (quarantine incomplete)" : "",
-                    verr[0] ? ": " : "");
-            if (verr[0])
-                fprintf(stderr, "fold: walk error: %s\n", verr);
-            fold_list_free(&list);
-            return -1;
-        }
-    }
-    if (mbuf_root_publish(v, root.pba, root.gen) != 0) {
-        fprintf(stderr, "fold: FAILED publishing the new root\n");
-        fold_list_free(&list);
-        return -1;
-    }
-#ifndef _WIN32
-    if (fold_abort_at("published")) {
-        vmux_barrier(v, "fold abort published");
-        kill(getpid(), SIGKILL);
-    }
-#endif
-
-    /* (3) reset the delta only after the new base is durable and named. A
-     * failure here leaves base+delta both carrying the keys, which replay
-     * resolves idempotently; a later fold_request retries.
-     * WP-M20: hold g_delta_lock so concurrent lock-free readers see either
-     * the old delta_index or the new empty one -- never a half-freed pointer.
-     *
-     * WP-inode-get-fold-race: THE CHAIN FREE BELONGS IN HERE. It used to run
-     * two lines further down, OUTSIDE the lock, on the strength of the comment
-     * above -- that a reader which resolved a ref under the lock has no use
-     * left for the bytes once it drops the lock. It did have use left for
-     * them: vol_delta_read_value reads a ref's value with two bare preads, and
-     * this is the code that frees the very blocks that ref names the moment
-     * the index is gone. The allocator hands them straight back
-     * (delta_new_segment writes a header and zeros across a 128 KiB stripe),
-     * so the reader decoded zeros and vol_inode_get answered -1 for an
-     * inode that was present, live and internally consistent -- ~1e-5 of all
-     * reads, and a wrong row rather than an error whenever the recycled block
-     * happened to hold one. Dropping the index and freeing what the index
-     * named is ONE step as far as a reader is concerned, so it is one critical
-     * section; vol_delta_read_value now takes this same lock across its
-     * preads, which is what makes the pairing work. */
-    uint64_t old_delta_pba = v->rt.delta_pba;
-    vol_delta_lock();
-    if (fold_delta_reset(v) != 0)
-        failed_reset = 1;
-    /* WP-M15: free superseded delta segments (saved before reset cleared them) */
-    (void)vol_reclaim_delta_segments(v, old_delta_pba, 0);
-    vol_delta_unlock();
-
-    /* WP-M15: bump epoch for reader drain, then reclaim base pages */
-    (void)vol_reclaim_bump_epoch();
-    fold_reclaim_hook(v, old_root, root);
+    rc = fold_finish_tree(v, old_root, root, ops);
     fold_list_free(&list);
-    return failed_reset ? -1 : 0;
+    return rc;
 }
 
 /* ---------------------------------------------------------------- trigger */
@@ -851,11 +896,29 @@ static int vol_fold_impl(invfs_volume *v)
  * caller simply leaves the delta to that fold or to the next trigger. */
 static pthread_mutex_t g_fold_gate = PTHREAD_MUTEX_INITIALIZER;
 
-int vol_fold_request(invfs_volume *v)
+int vol_fold_needed(invfs_volume *v)
 {
     uint64_t bytes = 0, records = 0, now;
-    int need = 0;
-    invfs_blkptr new_root;
+    if (!v || !(v->sb.vol_flags & VOLF_META) ||
+        (v->sb.vol_flags & VOLF_READONLY))
+        return 0;
+    if (vol_delta_count(v) == 0)
+        return 0;
+    vol_delta_stats(v, &records, NULL, &bytes);
+    if (bytes >= FOLD_TRIGGER_BYTES || records >= FOLD_TRIGGER_RECORDS)
+        return 1;
+    if (v->delta_oldest_when) {
+        now = fold_now_s();
+        if (now >= v->delta_oldest_when &&
+            now - v->delta_oldest_when >= FOLD_TRIGGER_AGE_S)
+            return 1;
+    }
+    return 0;
+}
+
+int vol_fold_request_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
+{
+    uint64_t bytes = 0, records = 0;
     int rc;
 
     if (!v || !(v->sb.vol_flags & VOLF_META)) {
@@ -868,16 +931,8 @@ int vol_fold_request(invfs_volume *v)
     }
     if (vol_delta_count(v) == 0)
         return 0;
-    vol_delta_stats(v, &records, NULL, &bytes);
-    if (bytes >= FOLD_TRIGGER_BYTES || records >= FOLD_TRIGGER_RECORDS)
-        need = 1;
-    if (!need && v->delta_oldest_when) {
-        now = fold_now_s();
-        if (now >= v->delta_oldest_when &&
-            now - v->delta_oldest_when >= FOLD_TRIGGER_AGE_S)
-            need = 1;
-    }
-    if (!need) {
+    if (!vol_fold_needed(v)) {
+        vol_delta_stats(v, &records, NULL, &bytes);
         fprintf(stderr, "fold: not triggered (%llu records, %llu MiB; "
                         "triggers %llu / %llu MiB)\n",
                 (unsigned long long)records, (unsigned long long)(bytes >> 20),
@@ -887,29 +942,42 @@ int vol_fold_request(invfs_volume *v)
     }
     if (pthread_mutex_trylock(&g_fold_gate) != 0)
         return 0;                  /* another fold is already on this volume */
+    __atomic_store_n(&v->fold_active, 1, __ATOMIC_RELEASE);
 
-    /* WP-M18: capture pre-fold root for reclaim_hook (called after fold) */
+    /* WP-M18: capture pre-fold root; fold_finish_tree runs fold_reclaim_hook
+     * exactly once (unlocked when ops != NULL). */
     if (vol_base_root(v, &v->fold_pre_root) != 0) {
         fprintf(stderr, "fold: FAILED capturing the pre-fold root\n");
+        __atomic_store_n(&v->fold_active, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_fold_gate);
         return -1;
     }
 
-    rc = vol_fold(v);
+    {
+        uint64_t t0 = INVFS_PERF_NOW_NS();
+        rc = vol_fold_impl_mt(v, ops);
+        uint64_t d = INVFS_PERF_NOW_NS() - t0;
+        INVFS_PERF_ADD(PERF_FOLD_CALLS, 1);
+        INVFS_PERF_ADD(PERF_FOLD_NS, d);
+        INVFS_PERF_MAX(PERF_FOLD_MAX_NS, d);
+    }
     if (rc != 0) {
         fprintf(stderr, "fold: vol_fold() returned %d -- the delta stays at "
                         "%llu record(s)\n", rc,
                 (unsigned long long)vol_delta_count(v));
+        __atomic_store_n(&v->fold_active, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_fold_gate);
         return -1;
     }
 
-    /* fold succeeded: call the reclaim hook with old and new roots */
-    if (vol_base_root(v, &new_root) == 0)
-        fold_reclaim_hook(v, v->fold_pre_root, new_root);
-
+    __atomic_store_n(&v->fold_active, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fold_gate);
     return 1;
+}
+
+int vol_fold_request(invfs_volume *v)
+{
+    return vol_fold_request_mt(v, NULL);
 }
 
 void vol_fold_reset_age(invfs_volume *v)

@@ -498,7 +498,7 @@ void wp25_on_free(invfs_volume *v, uint64_t pba, uint64_t nblocks)
             wp25_ent e = v->rawm[i];
             if (e.key >= pba && e.key < end) {
                 wp25_unmap(v, v->rawm_owner, e.ord);
-                vol_free_blocks(v, e.pba, e.plen);
+                vol_free_blocks_locked(v, e.pba, e.plen);
                 wp25_del(v->rawm, &v->rawm_n, e.key);
                 v->rawm_dirty = 1;
             } else {
@@ -511,7 +511,7 @@ void wp25_on_free(invfs_volume *v, uint64_t pba, uint64_t nblocks)
             wp25_ent e = v->tier[i];
             if (e.key >= pba && e.key < end) {
                 wp25_unmap(v, v->tier_owner, e.ord);
-                vol_free_blocks(v, e.pba, e.plen);
+                vol_free_blocks_locked(v, e.pba, e.plen);
                 wp25_del(v->tier, &v->tier_n, e.key);
                 v->tier_dirty = 1;
             } else {

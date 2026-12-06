@@ -870,6 +870,15 @@ typedef struct invfs_volume {
      * calloc-zeroed per open and is rebuilt from nothing; nothing here is
      * persisted and nothing here is trusted for a free decision. A stale
      * or missing entry costs a leaked page, never a wrong one. */
+    pthread_mutex_t bitmap_mu;   /* recursive: guards bitmap, bm_dirty*, zone free/cursors */
+    pthread_mutex_t bm_flush_mu; /* serializes vol_bitmap_flush() device writes */
+    pthread_mutex_t orph_mu;     /* guards v->orph candidate set */
+    pthread_mutex_t fold_side_mu;/* guards 0x04 side-log during unlocked fold verify */
+    int      fold_side_active;
+    uint8_t (*fold_side_addrs)[INVFS_RECIPE_ADDR_LEN];
+    size_t   fold_side_n, fold_side_cap;
+    volatile int bg_abort;       /* cooperative cancel for long bg verify/reclaim walks */
+    volatile int fold_active;    /* non-zero while g_fold_gate is active */
     struct invfs_orphan {
         uint64_t *pba;
         size_t    n, cap;
@@ -1754,6 +1763,20 @@ int vol_read_inode(invfs_volume *v, uint64_t inode_id, unsigned depth,
  * by publish before it names a page, and by vol_flush so allocations and
  * frees that land after the last publish are not dropped at close. */
 int vol_bitmap_flush(invfs_volume *v);
+void vol_free_blocks_locked(invfs_volume *v, uint64_t pba, uint64_t nblocks);
+int spt0_block_pinned_locked(invfs_volume *v, uint64_t pba, uint64_t nblocks);
+void vol_fold_side_note(invfs_volume *v,
+                        const uint8_t addr[INVFS_RECIPE_ADDR_LEN]);
+int btree_upsert_gen(invfs_volume *v, invfs_blkptr root, uint64_t target_gen,
+                     const uint8_t *k, uint16_t klen,
+                     const uint8_t *val, uint16_t vlen,
+                     invfs_blkptr *new_root_out);
+int btree_restamp_root_gen(invfs_volume *v, invfs_blkptr root,
+                           uint64_t target_gen, invfs_blkptr *new_root_out);
+int vol_recipe_upsert_into(invfs_volume *v, invfs_blkptr *root_io,
+                           uint64_t target_gen,
+                           const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                           const uint8_t *blob, size_t blen);
 
 /* WP-M8: content-addressed immutable recipe blobs (vol_btree.c). */
 int vol_recipe_store(invfs_volume *v, const uint8_t *blob, size_t blen,

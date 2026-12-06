@@ -722,18 +722,16 @@ static int bt_ins_rec(invfs_volume *v, invfs_blkptr node, bt_key key,
     return rc;
 }
 
-int btree_upsert(invfs_volume *v, invfs_blkptr root, bt_key key,
-                 bt_val val, invfs_blkptr *new_root_out)
+static int btree_upsert_with_gen(invfs_volume *v, invfs_blkptr root, uint64_t gen,
+                                 bt_key key, bt_val val,
+                                 invfs_blkptr *new_root_out)
 {
-    uint64_t gen;
     bt_up up;
 
     if (!v || !new_root_out)
         return -1;
     if ((key.n && !key.p) || (val.n && !val.p))
         return -1;
-
-    gen = (root.pba ? root.gen : 0) + 1;
 
     if (root.pba == 0) {
         bt_ent e;
@@ -757,6 +755,51 @@ int btree_upsert(invfs_volume *v, invfs_blkptr root, bt_key key,
         return 0;
     }
     return bt_grow_root(v, &up, gen, new_root_out);
+}
+
+int btree_upsert(invfs_volume *v, invfs_blkptr root, bt_key key,
+                 bt_val val, invfs_blkptr *new_root_out)
+{
+    uint64_t gen = (root.pba ? root.gen : 0) + 1;
+    return btree_upsert_with_gen(v, root, gen, key, val, new_root_out);
+}
+
+int btree_upsert_gen(invfs_volume *v, invfs_blkptr root, uint64_t target_gen,
+                     const uint8_t *k, uint16_t klen,
+                     const uint8_t *val, uint16_t vlen,
+                     invfs_blkptr *new_root_out)
+{
+    uint64_t min_gen = (root.pba ? root.gen : 0) + 1;
+    uint64_t gen = target_gen >= min_gen ? target_gen : min_gen;
+    return btree_upsert_with_gen(v, root, gen, (bt_key){k, klen},
+                                 (bt_val){val, vlen}, new_root_out);
+}
+
+int btree_restamp_root_gen(invfs_volume *v, invfs_blkptr root,
+                           uint64_t target_gen, invfs_blkptr *new_root_out)
+{
+    uint8_t buf[INVFS_BLOCK_SIZE];
+    bt_ent *e;
+    int n, level, rc;
+
+    if (!v || !new_root_out || root.pba == 0)
+        return -1;
+    if (target_gen <= root.gen) {
+        *new_root_out = root;
+        return 0;
+    }
+    e = (bt_ent *)malloc(sizeof(bt_ent) * BT_MAX_ENTRIES);
+    if (!e)
+        return -1;
+    if (bt_read(v, root, buf, e, &n, &level) != 0) {
+        free(e);
+        return -1;
+    }
+    rc = bt_write(v, level, target_gen, e, n, new_root_out);
+    free(e);
+    if (rc == 0)
+        new_root_out->flags |= INVFS_BP_ROOT;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1388,6 +1431,11 @@ static int bt_check_rec(invfs_volume *v, invfs_blkptr ptr, int expect_level,
 
     if (!e)
         return -1;
+    if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE)) {
+        bt_ck_err(ck, "aborted by shutdown");
+        free(e);
+        return -1;
+    }
     if (ptr.pba == 0 || ptr.pba >= ck->total) {
         bt_ck_err(ck, "null/out-of-range child pba");
         free(e);
@@ -1589,6 +1637,11 @@ static int bt_check_tol_rec(invfs_volume *v, invfs_blkptr ptr, int expect_level,
 
     if (!e)
         return -1;
+    if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE)) {
+        bt_ck_err(ck, "aborted by shutdown");
+        free(e);
+        return -1;
+    }
     if (ptr.pba == 0 || ptr.pba >= ck->total) {
         bt_ck_err(ck, "null/out-of-range child pba");
         free(e);
@@ -2389,9 +2442,10 @@ void btree_orphan_note_alloc(invfs_volume *v, uint64_t pba)
 {
     if (!v || pba == 0 || pba >= v->sb.total_blocks || !v->bitmap)
         return;
-    if (orph_set_ready(v) != 0)
-        return;             /* no filter -> no candidates; the seed pass retries */
-    (void)orph_cand_add(v, pba);
+    pthread_mutex_lock(&v->orph_mu);
+    if (orph_set_ready(v) == 0)
+        (void)orph_cand_add(v, pba);
+    pthread_mutex_unlock(&v->orph_mu);
 }
 
 /* THE SEED PASS. One cursor-carrying lap of the allocation bitmap, budgeted
@@ -2400,23 +2454,33 @@ void btree_orphan_note_alloc(invfs_volume *v, uint64_t pba)
  * I/O; only an ALLOCATED block costs a read, and only an allocated block
  * that validates as a base page joins the candidate set.
  *
- * It runs at most once per open. After the wrap, seed_done stays set and
- * this function costs two loads and a branch for the rest of the session --
- * which is what makes the steady-state per-fold cost independent of volume
- * size. */
+ * orph_mu is held only to snapshot the cursor and commit newly found PBAs;
+ * all mbuf_read() calls run unlocked so foreground writers never stall. */
 static void orph_seed_scan(invfs_volume *v, uint64_t budget, uint8_t *page)
 {
-    uint64_t total = v->sb.total_blocks, b, reads = 0;
+    uint64_t total = v->sb.total_blocks, b, reads = 0, sreads = 0;
+    uint64_t *found = NULL;
+    size_t nfound = 0, cap = 0;
+    int wrapped = 0;
 
-    if (v->orph.seed_done || !v->bitmap)
+    if (!v->bitmap)
         return;
+    pthread_mutex_lock(&v->orph_mu);
+    if (v->orph.seed_done) {
+        pthread_mutex_unlock(&v->orph_mu);
+        return;
+    }
     b = v->orph.seed_cursor ? v->orph.seed_cursor : 1;
+    pthread_mutex_unlock(&v->orph_mu);
+
     while (b < total && reads < budget) {
+        if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+            break;
         if (orph_in_dev1_reserve(v, b)) {
             b = v->sb.shadow_zone_start;
             continue;
         }
-        if (v->bitmap[b >> 3] == 0) {
+        if (__atomic_load_n(&v->bitmap[b >> 3], __ATOMIC_RELAXED) == 0) {
             b += 8 - (b & 7u);   /* advance to the next bitmap byte */
             continue;
         }
@@ -2425,17 +2489,40 @@ static void orph_seed_scan(invfs_volume *v, uint64_t budget, uint8_t *page)
             continue;       /* unreadable: leave it alone, as always */
         }
         reads++;
-        v->orph.seed_reads++;
+        sreads++;
         if (mbuf_page_validate(page) &&
-            mbuf_page_chdr(page)->level <= ORPHAN_MAX_LEVEL)
-            (void)orph_cand_add(v, b);
+            mbuf_page_chdr(page)->level <= ORPHAN_MAX_LEVEL) {
+            if (nfound == cap) {
+                size_t nc = cap ? cap * 2 : 128;
+                uint64_t *nf = (uint64_t *)realloc(found, nc * sizeof *nf);
+                if (nf) {
+                    found = nf;
+                    cap = nc;
+                }
+            }
+            if (nfound < cap)
+                found[nfound++] = b;
+        }
         b++;
     }
-    v->orph.seed_cursor = b;
-    if (b >= total) {
+    if (b >= total)
+        wrapped = 1;
+
+    pthread_mutex_lock(&v->orph_mu);
+    v->orph.seed_reads += sreads;
+    if (orph_set_ready(v) == 0) {
+        size_t j;
+        for (j = 0; j < nfound; j++)
+            (void)orph_cand_add(v, found[j]);
+    }
+    if (wrapped) {
         v->orph.seed_done = 1;
         v->orph.seed_cursor = 1;
+    } else if (b > v->orph.seed_cursor) {
+        v->orph.seed_cursor = b;
     }
+    pthread_mutex_unlock(&v->orph_mu);
+    free(found);
 }
 
 /* Offset of invfs_blkptr recipe inside invfs_inode_row. The row is the */
@@ -2485,12 +2572,14 @@ static int orphan_row_recipe(const uint8_t *val, uint16_t n, uint64_t *pba_out)
 /* the reachability diff's contract is tree structure, and changing it    */
 /* would change the existing reclaim's behaviour in the same commit.     */
 static int bt_mark_rec_deep(invfs_volume *v, invfs_blkptr ptr, uint8_t *seen,
-                            uint64_t total)
+                            uint64_t total, uint64_t *mreads_out)
 {
     uint8_t buf[INVFS_BLOCK_SIZE];
     bt_ent *e;
     int n, level, i;
 
+    if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+        return -1;
     if (ptr.pba == 0)
         return 0;
     if (ptr.pba >= total)
@@ -2498,7 +2587,8 @@ static int bt_mark_rec_deep(invfs_volume *v, invfs_blkptr ptr, uint8_t *seen,
     if (bit_get(seen, ptr.pba))
         return 0;
     bit_set(seen, ptr.pba);
-    v->orph.mark_reads++;
+    if (mreads_out)
+        (*mreads_out)++;
     if (mbuf_read_ptr(v, &ptr, buf) != 0)
         return -1;
     if (mbuf_page_chdr(buf)->level == INVFS_PAGE_LEVEL_LEAF) {
@@ -2520,7 +2610,7 @@ static int bt_mark_rec_deep(invfs_volume *v, invfs_blkptr ptr, uint8_t *seen,
                 continue;
             memset(&rp, 0, sizeof rp);
             rp.pba = pba;
-            if (bt_mark_rec_deep(v, rp, seen, total) != 0) {
+            if (bt_mark_rec_deep(v, rp, seen, total, mreads_out) != 0) {
                 free(e);
                 return -1;
             }
@@ -2536,7 +2626,7 @@ static int bt_mark_rec_deep(invfs_volume *v, invfs_blkptr ptr, uint8_t *seen,
         return -1;
     }
     for (i = 0; i < n; i++) {
-        if (bt_mark_rec_deep(v, e[i].child, seen, total) != 0) {
+        if (bt_mark_rec_deep(v, e[i].child, seen, total, mreads_out) != 0) {
             free(e);
             return -1;
         }
@@ -2595,44 +2685,53 @@ static int orphan_slot_ptr(invfs_volume *v, uint64_t pba, invfs_blkptr *out,
 int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
 {
     uint8_t *seen = NULL, page[INVFS_BLOCK_SIZE];
-    uint64_t *cand = NULL, *cgen = NULL;   /* looks-freeable pba + its gen */
+    uint64_t *cand = NULL, *cgen = NULL, *snap = NULL;
     uint64_t total, freed = 0, max_root_gen = 0, gen = 0;
-    invfs_blkptr root[2];
+    uint64_t creads = 0, mreads = 0, slot_pba[2];
+    invfs_blkptr root[2], pinned;
     int have_root = 0, nroot = 0, ncand = 0, i;
-    size_t k, keep;
+    size_t k, keep, n_snap = 0;
 
     if (!v)
         return -1;
     if (freed_out)
         *freed_out = 0;
-    /* No descriptor, or no in-RAM bitmap to work from: nothing to say, and
-     * nothing that can change inside this open, so a drain must stop here
-     * rather than spin on a state it can never leave. */
     if (!v->rt_present || !v->bitmap) {
+        pthread_mutex_lock(&v->orph_mu);
         v->orph.cands = 0;
         v->orph.settled = 1;
+        pthread_mutex_unlock(&v->orph_mu);
         return 0;
     }
     total = v->sb.total_blocks;
-    if (orph_set_ready(v) != 0)
-        return -1;                 /* no filter -> no collection at all */
+    pthread_mutex_lock(&v->orph_mu);
+    if (orph_set_ready(v) != 0) {
+        pthread_mutex_unlock(&v->orph_mu);
+        return -1;
+    }
     v->orph.calls++;
+    pthread_mutex_unlock(&v->orph_mu);
 
-    /* (1) BOTH RT30 slots are liveness roots. See the header comment. */
+    /* (1) Snapshot BOTH RT30 slots and pinned_root under rt_root_mu. */
+    pthread_mutex_lock(&v->rt_root_mu);
+    slot_pba[0] = v->rt.root_slot[0];
+    slot_pba[1] = v->rt.root_slot[1];
+    pinned = v->pinned_root;
+    pthread_mutex_unlock(&v->rt_root_mu);
+
     for (i = 0; i < 2; i++) {
-        uint64_t pba = v->rt.root_slot[i];
+        uint64_t pba = slot_pba[i];
         if (!pba)
             continue;
         if (pba >= total || orphan_slot_ptr(v, pba, &root[nroot], &gen) != 0) {
-            /* We do not fully know the RT30. Refuse to collect: a slot we
-             * cannot read is exactly the slot the reader would fall back
-             * to, and "probably unreachable" is how the volume loses a
-             * namespace silently. */
+            pthread_mutex_lock(&v->orph_mu);
+            v->orph.cand_reads += creads;
             v->orph.cands = 0;
             v->orph.settled = 1;
+            pthread_mutex_unlock(&v->orph_mu);
             return 0;
         }
-        v->orph.cand_reads++;
+        creads++;
         if (!have_root || gen > max_root_gen) {
             max_root_gen = gen;
             have_root = 1;
@@ -2640,42 +2739,55 @@ int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
         nroot++;
     }
     if (!have_root) {
-        /* RT30 names no root at all: there is no base tree to diff against,
-         * so every BPG3 page would look like an orphan. Do not guess. */
+        pthread_mutex_lock(&v->orph_mu);
+        v->orph.cand_reads += creads;
         v->orph.cands = 0;
         v->orph.settled = 1;
+        pthread_mutex_unlock(&v->orph_mu);
         return 0;
     }
 
-    /* (2) bounded seed slice + the whole candidate set. No frees here, so
-     * a partial pass is always safe; it can only mean "not this call". */
+    /* (2) Bounded seed slice + snapshot current candidate set. */
     orph_seed_scan(v, orph_budget(v), page);
+    if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+        return -1;
 
-    if (v->orph.n) {
-        cand = (uint64_t *)malloc(v->orph.n * sizeof *cand);
-        cgen = (uint64_t *)malloc(v->orph.n * sizeof *cgen);
+    pthread_mutex_lock(&v->orph_mu);
+    n_snap = v->orph.n;
+    if (n_snap) {
+        snap = (uint64_t *)malloc(n_snap * sizeof *snap);
+        if (!snap) {
+            pthread_mutex_unlock(&v->orph_mu);
+            return -1;
+        }
+        memcpy(snap, v->orph.pba, n_snap * sizeof *snap);
+    }
+    pthread_mutex_unlock(&v->orph_mu);
+
+    if (n_snap) {
+        cand = (uint64_t *)malloc(n_snap * sizeof *cand);
+        cgen = (uint64_t *)malloc(n_snap * sizeof *cgen);
         if (!cand || !cgen) {
+            free(snap);
             free(cand);
             free(cgen);
             return -1;
         }
     }
-    /* Compacting pass: this is the term that WP121 spent 48,732 reads on,
-     * and it now spends one read per block that could POSSIBLY be a base
-     * page. The full pool is not walked at all. */
-    keep = 0;
-    for (k = 0; k < v->orph.n; k++) {
-        uint64_t b = v->orph.pba[k];
+    for (k = 0; k < n_snap; k++) {
+        uint64_t b = snap[k];
         const invfs_page_hdr *h;
-        if (b == 0 || b >= total || !bit_get(v->bitmap, b)) {
-            if (b < total)
-                bit_clr(v->orph.inlist, b);
-            continue;               /* somebody else freed it: drop it */
+        if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE)) {
+            free(snap);
+            free(cand);
+            free(cgen);
+            return -1;
         }
-        v->orph.pba[keep++] = b;     /* still allocated: keep it in the set */
+        if (b == 0 || b >= total || !bit_get(v->bitmap, b))
+            continue;
         if (mbuf_read(v, b, page) != 0)
             continue;                /* unreadable: leave it alone */
-        v->orph.cand_reads++;
+        creads++;
         if (!mbuf_page_validate(page))
             continue;                /* not a base page: not ours */
         h = mbuf_page_chdr(page);
@@ -2687,20 +2799,31 @@ int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
         cgen[ncand] = h->gen;
         ncand++;
     }
-    v->orph.n = keep;
-    v->orph.cands = (uint64_t)keep;
+    free(snap);
+
     if (ncand == 0) {
-        /* Nothing even looks freeable, so the mark walk -- the only
-         * unbounded-ish term left -- is not paid. On a settled volume this
-         * is the steady state of a fold that allocated and published
-         * without abandoning anything reclaimable. */
         free(cand);
         free(cgen);
+        pthread_mutex_lock(&v->orph_mu);
+        v->orph.cand_reads += creads;
+        keep = 0;
+        for (k = 0; k < v->orph.n; k++) {
+            uint64_t b = v->orph.pba[k];
+            if (b == 0 || b >= total || !bit_get(v->bitmap, b)) {
+                if (b < total)
+                    bit_clr(v->orph.inlist, b);
+                continue;
+            }
+            v->orph.pba[keep++] = b;
+        }
+        v->orph.n = keep;
+        v->orph.cands = (uint64_t)keep;
         v->orph.settled = v->orph.seed_done;
+        pthread_mutex_unlock(&v->orph_mu);
         return 0;
     }
 
-    /* (3) a candidate exists, so pay for the complete mark set. */
+    /* (3) Build complete mark set unlocked (reads immutable COW pages). */
     {
         uint64_t bytes = (total + 7u) / 8u;
         seen = (uint8_t *)calloc(1, (size_t)bytes);
@@ -2710,15 +2833,14 @@ int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
             return -1;
         }
         for (i = 0; i < nroot; i++)
-            if (bt_mark_rec_deep(v, root[i], seen, total) != 0) {
+            if (bt_mark_rec_deep(v, root[i], seen, total, &mreads) != 0) {
                 free(seen);
                 free(cand);
                 free(cgen);
                 return -1;
             }
-        /* a live SPT0 save point pins its own base root. */
-        if (v->pinned_root.pba != 0 &&
-            bt_mark_rec_deep(v, v->pinned_root, seen, total) != 0) {
+        if (pinned.pba != 0 &&
+            bt_mark_rec_deep(v, pinned, seen, total, &mreads) != 0) {
             free(seen);
             free(cand);
             free(cgen);
@@ -2735,28 +2857,34 @@ int btree_collect_orphans(invfs_volume *v, uint64_t *freed_out)
         mbuf_free(v, b);
         if (bit_get(v->bitmap, b))
             continue;                /* retention held it: not freed */
-        bit_clr(v->orph.inlist, b);
         freed++;
     }
     free(seen);
     free(cand);
     free(cgen);
 
-    /* Drop the freed pages from the candidate set so it stays the size of
-     * the live tree plus what this session has not reclaimed yet -- which
-     * is the whole reason the next fold is cheap. */
+    /* Compact candidate set under orph_mu, preserving newly noted allocs. */
+    pthread_mutex_lock(&v->orph_mu);
+    v->orph.cand_reads += creads;
+    v->orph.mark_reads += mreads;
     keep = 0;
-    for (k = 0; k < v->orph.n; k++)
-        if (bit_get(v->bitmap, v->orph.pba[k]))
-            v->orph.pba[keep++] = v->orph.pba[k];
+    for (k = 0; k < v->orph.n; k++) {
+        uint64_t b = v->orph.pba[k];
+        if (b == 0 || b >= total || !bit_get(v->bitmap, b)) {
+            if (b < total)
+                bit_clr(v->orph.inlist, b);
+            continue;
+        }
+        v->orph.pba[keep++] = b;
+    }
     v->orph.n = keep;
+    v->orph.cands = (uint64_t)keep;
+    v->orph.settled = (v->orph.seed_done && freed == 0) ? 1 : 0;
+    v->orph.freed += freed;
+    pthread_mutex_unlock(&v->orph_mu);
 
     if (freed_out)
         *freed_out = freed;
-    v->orph.settled = (v->orph.seed_done && freed == 0) ? 1 : 0;
-    v->orph.freed += freed;
-    /* Make the frees durable in the same breath. A crash before this point
-     * leaves the blocks allocated (a leak), never shared. */
     if (freed && vol_bitmap_flush(v) != 0)
         return -1;
     return 0;
@@ -2766,6 +2894,7 @@ int btree_orphan_stats(const invfs_volume *v, struct invfs_orphan_stats *out)
 {
     if (!v || !out)
         return -1;
+    pthread_mutex_lock((pthread_mutex_t *)&v->orph_mu);
     out->calls      = v->orph.calls;
     out->cand_reads = v->orph.cand_reads;
     out->seed_reads = v->orph.seed_reads;
@@ -2774,6 +2903,7 @@ int btree_orphan_stats(const invfs_volume *v, struct invfs_orphan_stats *out)
     out->cands      = v->orph.cands;
     out->peak       = v->orph.peak;
     out->settled    = v->orph.settled ? 1 : 0;
+    pthread_mutex_unlock((pthread_mutex_t *)&v->orph_mu);
     return 0;
 }
 
@@ -2792,6 +2922,8 @@ int btree_collect_orphans_full(invfs_volume *v, uint64_t *freed_out)
     if (freed_out)
         *freed_out = 0;
     for (;;) {
+        if (__atomic_load_n(&v->bg_abort, __ATOMIC_ACQUIRE))
+            return -1;
         rc = btree_collect_orphans(v, &f);
         if (rc != 0)
             return rc;
@@ -2976,45 +3108,75 @@ int vol_bitmap_flush(invfs_volume *v)
     uint64_t bm_bytes = (uint64_t)v->bitmap_blocks * INVFS_BLOCK_SIZE;
     uint64_t base = v->sb.metadata_zone_start * INVFS_BLOCK_SIZE;
     uint64_t lo, hi;
+    uint8_t blk[INVFS_BLOCK_SIZE];
 
-    /* Dirty-BLOCK map first: write only the blocks that changed, in LBA
-     * order. The byte-range path below is kept for a volume whose map could
-     * not be allocated, and is the one that turned a single unlink into a
-     * 124 MiB write on the stand. */
+    pthread_mutex_lock(&v->bm_flush_mu);
+
+    /* Dirty-BLOCK map first: copy dirty 4 KiB blocks under bitmap_mu and
+     * write outside bitmap_mu via stateless io_pwrite (thread-safe). */
+    pthread_mutex_lock(&v->bitmap_mu);
     if (v->bm_dirty && v->bm_dirty_n) {
         for (lo = 0; lo < v->bitmap_blocks; lo++) {
             if (!bit_get(v->bm_dirty, lo))
                 continue;
-            if (io_seek(&v->io, base + lo * INVFS_BLOCK_SIZE) != 0 ||
-                io_write(&v->io, v->bitmap + lo * INVFS_BLOCK_SIZE,
-                         INVFS_BLOCK_SIZE) != 0)
-                return -1;
+            memcpy(blk, v->bitmap + lo * INVFS_BLOCK_SIZE, INVFS_BLOCK_SIZE);
             bit_clr(v->bm_dirty, lo);
+            if (v->bm_dirty_n)
+                v->bm_dirty_n--;
+            pthread_mutex_unlock(&v->bitmap_mu);
+            if (io_pwrite(&v->io, base + lo * INVFS_BLOCK_SIZE,
+                          blk, INVFS_BLOCK_SIZE) != 0) {
+                pthread_mutex_lock(&v->bitmap_mu);
+                if (!bit_get(v->bm_dirty, lo)) {
+                    bit_set(v->bm_dirty, lo);
+                    v->bm_dirty_n++;
+                }
+                pthread_mutex_unlock(&v->bitmap_mu);
+                pthread_mutex_unlock(&v->bm_flush_mu);
+                return -1;
+            }
+            pthread_mutex_lock(&v->bitmap_mu);
         }
-        v->bm_dirty_n = 0;
-        v->bm_lo = 1;
-        v->bm_hi = 0;
+        if (v->bm_dirty_n == 0) {
+            v->bm_lo = 1;
+            v->bm_hi = 0;
+        }
+        pthread_mutex_unlock(&v->bitmap_mu);
+        pthread_mutex_unlock(&v->bm_flush_mu);
         return 0;
     }
-    if (v->bm_lo > v->bm_hi)
+    if (v->bm_lo > v->bm_hi) {
+        pthread_mutex_unlock(&v->bitmap_mu);
+        pthread_mutex_unlock(&v->bm_flush_mu);
         return 0;   /* clean */
+    }
     lo = v->bm_lo;
     hi = v->bm_hi;
     if (hi > bm_bytes)
         hi = bm_bytes;
-    /* round out to whole blocks: the unbuffered path must not partially
-     * read-modify-write a bitmap block */
     lo -= lo % INVFS_BLOCK_SIZE;
     hi = ((hi + INVFS_BLOCK_SIZE - 1) / INVFS_BLOCK_SIZE) * INVFS_BLOCK_SIZE;
     if (hi > bm_bytes)
         hi = bm_bytes;
-    if (hi > lo) {
-        if (io_seek(&v->io, base + lo) != 0 ||
-            io_write(&v->io, v->bitmap + lo, (size_t)(hi - lo)) != 0)
-            return -1;
-    }
     v->bm_lo = 1;
     v->bm_hi = 0;
+    pthread_mutex_unlock(&v->bitmap_mu);
+
+    while (lo < hi) {
+        pthread_mutex_lock(&v->bitmap_mu);
+        memcpy(blk, v->bitmap + lo, INVFS_BLOCK_SIZE);
+        pthread_mutex_unlock(&v->bitmap_mu);
+        if (io_pwrite(&v->io, base + lo, blk, INVFS_BLOCK_SIZE) != 0) {
+            pthread_mutex_lock(&v->bitmap_mu);
+            if (v->bm_lo > v->bm_hi || lo < v->bm_lo) v->bm_lo = lo;
+            if (hi > v->bm_hi) v->bm_hi = hi;
+            pthread_mutex_unlock(&v->bitmap_mu);
+            pthread_mutex_unlock(&v->bm_flush_mu);
+            return -1;
+        }
+        lo += INVFS_BLOCK_SIZE;
+    }
+    pthread_mutex_unlock(&v->bm_flush_mu);
     return 0;
 }
 
@@ -4367,6 +4529,60 @@ static void blake3_addr(const uint8_t *buf, size_t len,
  * Recipes <= RECIPE_BLOB_MAX (3800 B) fit directly in one page value.
  * Larger recipes (> 3800 B, up to INVFS_RECIPE_STREAM_MAX) are chunked
  * across multiple keys: descriptor at 0x04||addr, chunks at 0x04||addr||0x00||idx. */
+int vol_recipe_upsert_into(invfs_volume *v, invfs_blkptr *root_io,
+                           uint64_t target_gen,
+                           const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                           const uint8_t *blob, size_t blen)
+{
+    uint8_t kb[RECIPE_KEY_LEN];
+    invfs_blkptr cur_root, nr;
+    bt_val val;
+
+    if (!v || !root_io || !blob || blen == 0 || blen > INVFS_RECIPE_STREAM_MAX)
+        return -1;
+    cur_root = *root_io;
+    recipe_key(kb, addr);
+    if (blen <= RECIPE_BLOB_MAX) {
+        if (btree_upsert_gen(v, cur_root, target_gen, kb, RECIPE_KEY_LEN,
+                             blob, (uint16_t)blen, &nr) != 0)
+            return -1;
+        *root_io = nr;
+        return 0;
+    }
+    uint32_t n_chunks = (uint32_t)((blen + INVFS_RECIPE_CHUNK_DATA - 1) /
+                                   INVFS_RECIPE_CHUNK_DATA);
+    if (n_chunks > 0xFFFFu)
+        return -1;
+    invfs_recipe_desc desc;
+    desc.magic = INVFS_RECIPE_MAGIC_RMC1;
+    desc.total_len = (uint32_t)blen;
+    desc.n_chunks = (uint16_t)n_chunks;
+
+    for (uint32_t i = 0; i < n_chunks; i++) {
+        uint8_t ckb[INVFS_RECIPE_CHUNK_KEY_LEN];
+        size_t off = (size_t)i * INVFS_RECIPE_CHUNK_DATA;
+        size_t clen = (blen - off > INVFS_RECIPE_CHUNK_DATA)
+                    ? INVFS_RECIPE_CHUNK_DATA
+                    : (blen - off);
+        recipe_chunk_key(ckb, addr, (uint16_t)i);
+        val.p = blob + off;
+        val.n = (uint16_t)clen;
+        if (btree_upsert_gen(v, cur_root, target_gen,
+                             ckb, INVFS_RECIPE_CHUNK_KEY_LEN,
+                             val.p, val.n, &nr) != 0)
+            return -1;
+        cur_root = nr;
+        target_gen = cur_root.gen + 1;
+    }
+    val.p = (const uint8_t *)&desc;
+    val.n = (uint16_t)sizeof(desc);
+    if (btree_upsert_gen(v, cur_root, target_gen, kb, RECIPE_KEY_LEN,
+                         val.p, val.n, &nr) != 0)
+        return -1;
+    *root_io = nr;
+    return 0;
+}
+
 int vol_recipe_store(invfs_volume *v, const uint8_t *blob, size_t blen,
                         uint8_t addr_out[INVFS_RECIPE_ADDR_LEN])
 {
@@ -4392,49 +4608,12 @@ int vol_recipe_store(invfs_volume *v, const uint8_t *blob, size_t blen,
         return -1;
     if (!found) {
         uint64_t old_gen = root.gen;
-        if (blen <= RECIPE_BLOB_MAX) {
-            val.p = blob;
-            val.n = (uint16_t)blen;
-            if (btree_upsert(v, root, (bt_key){kb, RECIPE_KEY_LEN}, val,
-                             &nr) != 0)
-                return -1;
-            if (publish(v, nr, old_gen) != 0)
-                return -1;
-        } else {
-            uint32_t n_chunks = (uint32_t)((blen + INVFS_RECIPE_CHUNK_DATA - 1) /
-                                           INVFS_RECIPE_CHUNK_DATA);
-            if (n_chunks > 0xFFFFu)
-                return -1;
-            invfs_recipe_desc desc;
-            desc.magic = INVFS_RECIPE_MAGIC_RMC1;
-            desc.total_len = (uint32_t)blen;
-            desc.n_chunks = (uint16_t)n_chunks;
-
-            invfs_blkptr cur_root = root;
-            for (uint32_t i = 0; i < n_chunks; i++) {
-                uint8_t ckb[INVFS_RECIPE_CHUNK_KEY_LEN];
-                size_t off = (size_t)i * INVFS_RECIPE_CHUNK_DATA;
-                size_t clen = (blen - off > INVFS_RECIPE_CHUNK_DATA)
-                            ? INVFS_RECIPE_CHUNK_DATA
-                            : (blen - off);
-                recipe_chunk_key(ckb, addr, (uint16_t)i);
-                val.p = blob + off;
-                val.n = (uint16_t)clen;
-                if (btree_upsert(v, cur_root,
-                                 (bt_key){ckb, INVFS_RECIPE_CHUNK_KEY_LEN},
-                                 val, &nr) != 0)
-                    return -1;
-                cur_root = nr;
-            }
-            /* Insert multi-chunk descriptor under main key */
-            val.p = (const uint8_t *)&desc;
-            val.n = (uint16_t)sizeof(desc);
-            if (btree_upsert(v, cur_root, (bt_key){kb, RECIPE_KEY_LEN},
-                             val, &nr) != 0)
-                return -1;
-            if (publish(v, nr, old_gen) != 0)
-                return -1;
-        }
+        nr = root;
+        if (vol_recipe_upsert_into(v, &nr, old_gen + 1, addr, blob, blen) != 0)
+            return -1;
+        if (publish(v, nr, old_gen) != 0)
+            return -1;
+        vol_fold_side_note(v, addr);
     }
     if (addr_out)
         memcpy(addr_out, addr, INVFS_RECIPE_ADDR_LEN);

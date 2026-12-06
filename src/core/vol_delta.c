@@ -1493,6 +1493,7 @@ static void dl_reserve_segment(invfs_volume *v, uint64_t pba)
         return;
     if (end > v->sb.total_blocks)
         end = v->sb.total_blocks;
+    pthread_mutex_lock(&v->bitmap_mu);
     for (b = pba; b < end; b++) {
         if (bit_get(v->bitmap, b))
             continue;
@@ -1512,6 +1513,7 @@ static void dl_reserve_segment(invfs_volume *v, uint64_t pba)
             }
         }
     }
+    pthread_mutex_unlock(&v->bitmap_mu);
 }
 
 /* ------------------------------------------------------------------ */

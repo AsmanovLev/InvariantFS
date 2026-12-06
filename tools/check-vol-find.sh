@@ -62,18 +62,18 @@ src/cli/crc32c_test.c:364:ACTS  # LEG 4: a miss FAILS the test. Whether the name
 src/cli/crc32c_test.c:368:ACTS  # LEG 4: the diagnostic that names the name whose lookup missed. Reached only after :364 has already failed, so it reports rather than decides.
 src/cli/crc32c_test.c:413:ACTS  # LEG 5: as :364, on the cross-machine reopen, where a miss is the reported symptom.
 src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
-src/cli/fuse_fs.c:1904:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
-src/cli/fuse_fs.c:2216:SKIP
-src/cli/fuse_fs.c:3364:SKIP   # close stamp: re-read the row so a chmod during the open survives it
-src/cli/fuse_fs.c:3379:SKIP
-src/cli/fuse_fs.c:3619:SKIP
-src/cli/fuse_fs.c:3691:SKIP
-src/cli/fuse_fs.c:4028:SKIP
-src/cli/fuse_fs.c:4264:SKIP
-src/cli/fuse_fs.c:4352:SKIP
-src/cli/fuse_fs.c:4387:SKIP
-src/cli/fuse_fs.c:4418:SKIP
-src/cli/fuse_fs.c:4644:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
+src/cli/fuse_fs.c:1946:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
+src/cli/fuse_fs.c:2258:SKIP
+src/cli/fuse_fs.c:3459:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3474:SKIP
+src/cli/fuse_fs.c:3714:SKIP
+src/cli/fuse_fs.c:3786:SKIP
+src/cli/fuse_fs.c:4123:SKIP
+src/cli/fuse_fs.c:4359:SKIP
+src/cli/fuse_fs.c:4447:SKIP
+src/cli/fuse_fs.c:4482:SKIP
+src/cli/fuse_fs.c:4513:SKIP
+src/cli/fuse_fs.c:4740:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP
@@ -160,10 +160,10 @@ src/core/vol_sweep.c:2042:SKIP
 src/core/vol_sweep.c:2121:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
 src/core/vol_textzone.c:808:SKIP
 src/core/vol_tier.c:304:SKIP
-src/core/volume.c:1283:SKIP   # reserve scan: direct .ivpack file lookup
-src/core/volume.c:1304:SKIP   # reserve scan: manifest miss skips the pack; registration is the measurement
-src/core/volume.c:1769:SKIP   # tier_owner / rawm_owner anchors (vol_open_inner)
-src/core/volume.c:1770:SKIP   # shifted by the PERF_PROFILING counters in volume.c
+src/core/volume.c:1299:SKIP   # reserve scan: direct .ivpack file lookup
+src/core/volume.c:1320:SKIP   # reserve scan: manifest miss skips the pack; registration is the measurement
+src/core/volume.c:1798:SKIP   # tier_owner / rawm_owner anchors (vol_open_inner)
+src/core/volume.c:1799:SKIP   # shifted by the PERF_PROFILING counters in volume.c
 src/recipes/zip.c:141:SKIP
 src/recipes/zip.c:145:SKIP
 "

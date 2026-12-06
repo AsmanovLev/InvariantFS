@@ -828,6 +828,25 @@ int vol_fold(invfs_volume *v);
  * or oldest-record age); otherwise a no-op. Returns 1 = folded, 0 = below
  * threshold / empty, -1 = error. This is what WP-M18's sweep calls. */
 int vol_fold_request(invfs_volume *v);
+/* Optional lock-handoff hooks for background daemon folding: when non-NULL,
+ * vol_fold_request_mt() releases the caller's coarse lock (e.g. g_io_lock)
+ * around the long read-only verify (btree_check_tolerant) and post-publish
+ * orphan reclaim phases so foreground reads/writes continue uninterrupted. */
+typedef struct vol_fold_lock_ops {
+    void (*unlock)(void *ctx);
+    void (*lock)(void *ctx);
+    void *ctx;
+} vol_fold_lock_ops;
+int vol_fold_request_mt(invfs_volume *v, const vol_fold_lock_ops *ops);
+/* Signal any long-running background metadata walk (verify, orphan reclaim)
+ * on this volume to abort cooperatively (e.g. on FUSE shutdown/unmount). */
+void vol_bg_abort(invfs_volume *v);
+/* Non-zero while a fold/verify/reclaim pass holds the fold gate. */
+int vol_fold_is_active(const invfs_volume *v);
+/* Reset cooperative abort flag once background threads have joined. */
+void vol_bg_abort_clear(invfs_volume *v);
+/* 1 if delta meets D2 fold thresholds (silent, no stderr output), else 0. */
+int vol_fold_needed(invfs_volume *v);
 /* Force the next fold regardless of the age component of the trigger (used
  * by tests and by an explicit operator sweep). */
 void vol_fold_reset_age(invfs_volume *v);

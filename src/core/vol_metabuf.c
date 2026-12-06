@@ -262,23 +262,11 @@ static uint64_t mb_alloc_meta_zone(invfs_volume *v)
         return 0;
     if (end > v->sb.total_blocks)
         end = v->sb.total_blocks;
-    /* A previous full scan PROVED this zone empty, and nothing has been freed
-     * into it since: mbuf_free clears the flag for a page in the zone
-     * (vol_metabuf.c:351) and vol_open clears it on every mount (:226). So a
-     * second scan cannot find anything, and walking metadata_zone_blocks bits
-     * to re-learn that is pure overhead -- on a 4 GiB volume the zone is
-     * 24 608 blocks, i.e. ~25 us of scanning per allocation, paid before any
-     * real work.
-     *
-     * That cost was invisible until it was counted. It matters because the
-     * number of page allocations per unit of work is not constant: the
-     * incremental fold allocates ~3 pages (one per level of the root-to-leaf
-     * path) for EVERY delta record, while the bulk builder allocates about one
-     * page per fill. Measured, same 40 003-record delta: incremental fold
-     * 4.31 s (107 us/record) vs INVFS_FOLD_BULK=1 0.167 s (4.2 us/record).
-     * Most of that 107 us was this scan, not the tree. */
-    if (v->mb_alloc_fail_run)
+    pthread_mutex_lock(&v->bitmap_mu);
+    if (v->mb_alloc_fail_run) {
+        pthread_mutex_unlock(&v->bitmap_mu);
         return 0;                     /* nothing walked: the point of the flag */
+    }
     i = v->mb_alloc_cursor;
     if (i < start || i >= end)
         i = start;
@@ -314,6 +302,7 @@ static uint64_t mb_alloc_meta_zone(invfs_volume *v)
             v->mb_alloc_cursor = (i + 1 < end) ? i + 1 : start;
             v->mb_alloc_fail_run = 0;
             v->mb_zone_scan_iters += n + 1;
+            pthread_mutex_unlock(&v->bitmap_mu);
             return i;
         }
         i = (i + 1 < end) ? i + 1 : start;
@@ -321,6 +310,7 @@ static uint64_t mb_alloc_meta_zone(invfs_volume *v)
     v->mb_alloc_fail_run = 1;
     v->mb_zone_scan_runs++;
     v->mb_zone_scan_iters += end - start;
+    pthread_mutex_unlock(&v->bitmap_mu);
     return 0;
 }
 
@@ -388,7 +378,8 @@ void mbuf_free(invfs_volume *v, uint64_t pba)
 {
     if (!v || pba == 0)
         return;
-    vol_free_blocks(v, pba, 1);
+    pthread_mutex_lock(&v->bitmap_mu);
+    vol_free_blocks_locked(v, pba, 1);
     /* vol_free_blocks has no metadata-zone branch (metadata pbas sit below
      * raw_zone_start), so keep the metadata counters symmetric here and
      * rewind the cursor so the hole is found again. Mirror the save-point
@@ -402,6 +393,7 @@ void mbuf_free(invfs_volume *v, uint64_t pba)
         if (pba < v->mb_alloc_cursor && v->mb_alloc_cursor != 0)
             v->mb_alloc_cursor = pba;
     }
+    pthread_mutex_unlock(&v->bitmap_mu);
 }
 
 /* ------------------------------------------------------------------ */
@@ -472,10 +464,14 @@ int mbuf_rt30_load(invfs_volume *v)
 
 int mbuf_rt30_store(invfs_volume *v)
 {
+    invfs_rt rt_copy;
     if (!v)
         return -1;
+    pthread_mutex_lock(&v->rt_root_mu);
     v->rt.crc32c = invfs_crc32c(&v->rt, offsetof(invfs_rt, crc32c));
-    if (io_pwrite(&v->io, INVFS_RT_OFF, &v->rt, sizeof v->rt) != 0)
+    rt_copy = v->rt;
+    pthread_mutex_unlock(&v->rt_root_mu);
+    if (io_pwrite(&v->io, INVFS_RT_OFF, &rt_copy, sizeof rt_copy) != 0)
         return -1;
     /* The mirror is stale the instant the primary lands. Refreshing it here
      * rather than at the callers is deliberate: mbuf_rt30_store is the ONE

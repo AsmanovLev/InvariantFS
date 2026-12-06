@@ -272,7 +272,7 @@ FRB_T := $(CURDIR)/build/frbtest
 HD_T := $(CURDIR)/build/hdtest
 
 TOOLS   := invf-mkfs invf-verify invf-fsck invf-cp invf-cat invf-ls invf-stat \
-           invf-zip invf-fuse invf-import invf-convert invf-sweep invf-concat \
+           invf-zip invf-fuse invf-import invf-convert invf-sweep invf-fold invf-concat \
            invf-stats invf-verbatim invf-reconsolidate invf-resize invf-rollback invf-pack invf-absorb \
            invf-vnode invf-plugin-host
 
@@ -372,7 +372,7 @@ CLI_MAINS := verify fsck cp cat concat ls why dedupe_sim arctest blkio_test resi
 table_sync_evict_test write_create_path_test tz_registry_test \
 otrunc_test sib_walk_test chmod_acl_write_test bang_name_test sweep_bang_test \
 read_named_test sweep_report_bang_test sweep_tree_bang_test \
-crc32c_test handler_doom_test concat_reflink_test
+crc32c_test handler_doom_test concat_reflink_test fold_mt_test
 # WP-ABSORB: mkfs is the only tool that links the absorb module (a niche
 # in-place adoption; see src/cli/absorb.h). It is defined explicitly rather than
 # from CLI_MAINS, and the extra object travels in mkfs_EXTRA so the shared rule
@@ -467,6 +467,11 @@ $(OBJ)/invf-convert.o: tools/invf-convert.c | $(OBJ)
 $(OUT)/invf-sweep: $(OBJ)/invf-sweep.o $(CORE_O)
 	$(CC) $(CFLAGS) -Itools -o $@ $< $(CORE_O) $(LDLIBS)
 $(OBJ)/invf-sweep.o: tools/invf-sweep.c | $(OBJ)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OUT)/invf-fold: $(OBJ)/invf-fold.o $(CORE_O)
+	$(CC) $(CFLAGS) -Itools -o $@ $< $(CORE_O) $(LDLIBS)
+$(OBJ)/invf-fold.o: tools/invf-fold.c | $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OUT)/invf-rollback: $(OBJ)/invf-rollback.o $(CORE_O)
@@ -1014,6 +1019,7 @@ TEST_SHARD_DEPS = helpers $(TEST_BINS) $(OUT)/invf-arctest $(OUT)/invf-blkio_tes
       $(OUT)/invf-gz_header_test \
       $(OUT)/invf-ivpack_packs_test $(OUT)/invf-mkfs $(OUT)/invf-cp \
       $(OUT)/invf-concat $(OUT)/invf-concat_reflink_test \
+      $(OUT)/invf-fold $(OUT)/invf-fold_mt_test \
       $(OUT)/invf-sweep $(OUT)/invf-fsck $(OUT)/invf-plugin-host \
       plugin-so helpers $(CORE_OBJS_FILE) all
 
@@ -1575,6 +1581,8 @@ test-shard-4: $(TEST_SHARD_DEPS) test-shard-check plugin-so
 # volume that was built, reclaimed and then damaged -- the damage leg
 # is what a wrong liveness predicate cannot survive.
 	$(TESTENV) $(TESTISO) bash tools/test-orphan-reclaim.sh
+	$(OUT)/invf-fold --version >/dev/null
+	$(TESTENV) $(TESTISO) $(OUT)/invf-fold_mt_test /tmp
 # WP138: invf-import must never DROP a path without naming it. This is
 # the silent-absence shape -- run as an ordinary user, /etc/shadow and
 # every other root-only path were skipped, the tool exited 0, and

@@ -77,15 +77,16 @@ static int  spt0_data_ok(invfs_volume *v, char *err, size_t errlen);
 static void spt0_pinned_from_pba(invfs_volume *v, uint64_t base_root)
 {
     uint8_t page[INVFS_BLOCK_SIZE];
+    invfs_blkptr p;
 
-    memset(&v->pinned_root, 0, sizeof v->pinned_root);
-    v->pinned_root.pba = base_root;
-    if (!base_root)
-        return;
-    if (mbuf_read(v, base_root, page) != 0 || !mbuf_page_validate(page))
-        return;                        /* unverifiable: fail closed, see above */
-    mbuf_ptr_set(&v->pinned_root, base_root, page,
-                 INVFS_BP_ROOT | INVFS_BP_PINNED);
+    memset(&p, 0, sizeof p);
+    p.pba = base_root;
+    if (base_root && mbuf_read(v, base_root, page) == 0 &&
+        mbuf_page_validate(page))
+        mbuf_ptr_set(&p, base_root, page, INVFS_BP_ROOT | INVFS_BP_PINNED);
+    pthread_mutex_lock(&v->rt_root_mu);
+    v->pinned_root = p;
+    pthread_mutex_unlock(&v->rt_root_mu);
 }
 
 static uint32_t spt0_crc(const invfs_spt0 *s)
@@ -102,7 +103,9 @@ int spt0_load(invfs_volume *v)
         return -1;
     v->savepoint_live = 0;
     memset(&v->spt0, 0, sizeof v->spt0);
+    pthread_mutex_lock(&v->rt_root_mu);
     memset(&v->pinned_root, 0, sizeof v->pinned_root);
+    pthread_mutex_unlock(&v->rt_root_mu);
     /* WP96: the hold is a VOLUME property, so it is keyed on the on-disk pin
      * descriptor (like v2's ck_present), not on this session having armed
      * anything: a FUSE write's retire path and a delete must see it too. */
@@ -482,26 +485,42 @@ static int spn_map_load(invfs_volume *v)
 {
     spn_file_hdr fh;
     size_t len;
+    uint8_t *tmp;
+    int armed;
 
-    if (v->spn_bitmap)
+    pthread_mutex_lock(&v->bitmap_mu);
+    if (v->spn_bitmap) {
+        pthread_mutex_unlock(&v->bitmap_mu);
         return 0;
-    if (!v->spn_pba || !v->spn_blocks)
+    }
+    if (!v->spn_pba || !v->spn_blocks) {
+        pthread_mutex_unlock(&v->bitmap_mu);
         return 0;
+    }
+    armed = v->spn_armed;
+    pthread_mutex_unlock(&v->bitmap_mu);
+    (void)armed;
+
     if (spn_file_hdr_read(v, v->spn_pba, &fh) != 0)
         return -1;
     len = spn_map_read_len(v, fh.bitmap_bytes);
-    /* An armed pin whose run describes no blocks is a pin this process cannot
-     * establish, and reporting that is better than installing an all-zero map
-     * that answers spt0_block_pinned() "nothing is held" for every block the
-     * window is holding. The caller's existing message says the hold is
-     * inactive; that is honest. */
     if (len == 0)
         return -1;
-    v->spn_bitmap = (uint8_t *)calloc(1, spn_map_bytes(v));
-    if (!v->spn_bitmap)
+    tmp = (uint8_t *)calloc(1, spn_map_bytes(v));
+    if (!tmp)
         return -1;
-    return spn_run_read(v, v->spn_pba, spn_map_off(fh.ndig), v->spn_bitmap,
-                        len);
+    if (spn_run_read(v, v->spn_pba, spn_map_off(fh.ndig), tmp, len) != 0) {
+        free(tmp);
+        return -1;
+    }
+    pthread_mutex_lock(&v->bitmap_mu);
+    if (v->spn_bitmap) {
+        free(tmp);
+    } else {
+        v->spn_bitmap = tmp;
+    }
+    pthread_mutex_unlock(&v->bitmap_mu);
+    return 0;
 }
 
 /* Read the pin file's digest table (sorted by pba; a shared pba can appear
@@ -569,8 +588,12 @@ static uint8_t *spn_old_map_load(invfs_volume *v, uint64_t pba)
 
 static void spn_map_free(invfs_volume *v)
 {
-    free(v->spn_bitmap);
+    uint8_t *old;
+    pthread_mutex_lock(&v->bitmap_mu);
+    old = v->spn_bitmap;
     v->spn_bitmap = NULL;
+    pthread_mutex_unlock(&v->bitmap_mu);
+    free(old);
 }
 
 /* Arm/disarm from the on-disk descriptor. Called at open (so a foreign
@@ -581,21 +604,27 @@ static void spn_sync_armed(invfs_volume *v)
     int rc;
 
     if (!v || !(v->sb.vol_flags & VOLF_META)) {
-        if (v) v->spn_armed = 0;
+        if (v) {
+            pthread_mutex_lock(&v->bitmap_mu);
+            v->spn_armed = 0;
+            pthread_mutex_unlock(&v->bitmap_mu);
+        }
         return;
     }
     rc = spn_desc_load(v, &s);
     if (rc != 0) {
+        pthread_mutex_lock(&v->bitmap_mu);
         v->spn_armed = 0;
+        pthread_mutex_unlock(&v->bitmap_mu);
         v->spn_pba = v->spn_blocks = v->spn_npinned = 0;
         return;
     }
     v->spn_pba = s.pba;
     v->spn_blocks = s.blocks;
     v->spn_npinned = s.npinned;
-    /* ARMED is a claim about the volume, not about this session: a save point
-     * that is not live cannot pin anything, whatever the descriptor says. */
+    pthread_mutex_lock(&v->bitmap_mu);
     v->spn_armed = (s.flags & INVFS_SPN0_F_ARMED) && v->savepoint_live;
+    pthread_mutex_unlock(&v->bitmap_mu);
     if (!v->spn_armed)
         spn_map_free(v);
 }
@@ -1326,17 +1355,19 @@ static int spt0_pin_take(invfs_volume *v, uint64_t root_pba,
         vol_free_blocks(v, old_pba, old_blocks);
     free(old_map);
 
-    v->spn_bitmap = NULL;
+    spn_map_free(v);
     v->spn_pba = s.pba;
     v->spn_blocks = s.blocks;
     v->spn_npinned = s.npinned;
-    v->spn_armed = s.flags & INVFS_SPN0_F_ARMED;
-    if (v->spn_armed && spn_map_load(v) != 0) {
+    if ((s.flags & INVFS_SPN0_F_ARMED) && spn_map_load(v) != 0) {
         fprintf(stderr, "[spt0] save point: the data pin is on disk but "
                 "unreadable in memory; the hold is inactive for this "
                 "process\n");
-        v->spn_bitmap = NULL;
+        spn_map_free(v);
     }
+    pthread_mutex_lock(&v->bitmap_mu);
+    v->spn_armed = s.flags & INVFS_SPN0_F_ARMED;
+    pthread_mutex_unlock(&v->bitmap_mu);
     fprintf(stderr, "[spt0] save point: %s%llu blocks (%llu segments, "
             "%llu already damaged) in %llu blocks of mark set at pba %llu\n",
             v->spn_armed ? "pinned " : "pin DISABLED, would have pinned ",
@@ -1444,8 +1475,10 @@ int spt0_capture(invfs_volume *v)
      * walked through mbuf_read_ptr like any other root, and a hand-assembled
      * one with checksum = 0 / gen = 0 fails that check (spt0_pinned_from_pba).
      * No extra I/O: the page is already in hand. */
+    pthread_mutex_lock(&v->rt_root_mu);
     v->pinned_root = root;
     v->pinned_root.flags |= INVFS_BP_PINNED;
+    pthread_mutex_unlock(&v->rt_root_mu);
     v->savepoint_live = 1;
 
     if (spt0_store(v) != 0) {
@@ -1825,6 +1858,7 @@ int spt0_restore(invfs_volume *v)
      * delta truncation's own segment frees would be refused. The mark set
      * stays on disk as the next capture's reclaim worklist. */
     v->spn_armed = 0;
+    pthread_mutex_unlock(&v->bitmap_mu);
     spn_map_free(v);
 
     if (mbuf_read(v, base_root, page) != 0)
@@ -1884,7 +1918,9 @@ int spt0_drop(invfs_volume *v)
     was_live = v->savepoint_live;
 
     v->savepoint_live = 0;
+    pthread_mutex_lock(&v->rt_root_mu);
     memset(&v->pinned_root, 0, sizeof v->pinned_root);
+    pthread_mutex_unlock(&v->rt_root_mu);
     memset(&v->spt0, 0, sizeof v->spt0);
     /* WP96: dropping the window RELEASES the pin -- that is the whole point
      * of invf-sweep --realize, and a dropped save point that kept holding
@@ -1892,7 +1928,9 @@ int spt0_drop(invfs_volume *v)
      * set itself stays on disk (disarmed) as the next capture's reclaim
      * worklist: those blocks are now ordinary garbage that the next capture
      * frees if no live recipe names them. */
+    pthread_mutex_lock(&v->bitmap_mu);
     v->spn_armed = 0;
+    pthread_mutex_unlock(&v->bitmap_mu);
     v->spn_delta_segs = 0;
     v->spn_delta_head = 0;
     spn_map_free(v);
@@ -1923,21 +1961,34 @@ int spt0_drop(invfs_volume *v)
  * republish a recipe over somebody else's bytes. The blocks stay ALLOCATED
  * in the real bitmap; the next capture's reclaim pass is what gives them
  * back, once no live recipe names them. */
-int spt0_block_pinned(invfs_volume *v, uint64_t pba, uint64_t nblocks)
+int spt0_block_pinned_locked(invfs_volume *v, uint64_t pba, uint64_t nblocks)
 {
     uint64_t i, end;
 
-    if (!v || !v->spn_armed || !v->spn_bitmap || v->spn_nopin)
+    if (!v || v->spn_nopin || pba >= v->sb.total_blocks)
         return 0;
-    if (pba >= v->sb.total_blocks)
+    if (!v->spn_armed || !v->spn_bitmap)
         return 0;
     end = pba + nblocks;
     if (end > v->sb.total_blocks)
         end = v->sb.total_blocks;
-    for (i = pba; i < end; i++)
+    for (i = pba; i < end; i++) {
         if (bit_get(v->spn_bitmap, i))
             return 1;
+    }
     return 0;
+}
+
+int spt0_block_pinned(invfs_volume *v, uint64_t pba, uint64_t nblocks)
+{
+    int hit;
+
+    if (!v || v->spn_nopin || pba >= v->sb.total_blocks)
+        return 0;
+    pthread_mutex_lock(&v->bitmap_mu);
+    hit = spt0_block_pinned_locked(v, pba, nblocks);
+    pthread_mutex_unlock(&v->bitmap_mu);
+    return hit;
 }
 
 int spt0_info(const invfs_volume *v, invfs_spt0 *out)
