@@ -139,8 +139,8 @@ int main(int argc, char **argv)
             goto out;
         }
     }
-    g_v->delta_oldest_when = 1; /* force D2 age threshold */
-    ok(vol_fold_needed(g_v) == 1, "vol_fold_needed triggers on age");
+    g_v->delta_bytes = 64ull << 20; /* trigger D2 size threshold deterministically (uptime-independent) */
+    ok(vol_fold_needed(g_v) == 1, "vol_fold_needed triggers at 64 MiB delta_bytes");
 
     g_unlock_phase = 0;
     g_abort_on_unlock = 0;
@@ -192,7 +192,7 @@ int main(int argc, char **argv)
             goto out;
         }
     }
-    g_v->delta_oldest_when = 1;
+    g_v->delta_bytes = 64ull << 20;
     g_abort_on_unlock = 1;
     g_unlock_phase = 0;
     {
