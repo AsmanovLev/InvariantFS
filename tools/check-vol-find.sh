@@ -62,18 +62,18 @@ src/cli/crc32c_test.c:364:ACTS  # LEG 4: a miss FAILS the test. Whether the name
 src/cli/crc32c_test.c:368:ACTS  # LEG 4: the diagnostic that names the name whose lookup missed. Reached only after :364 has already failed, so it reports rather than decides.
 src/cli/crc32c_test.c:413:ACTS  # LEG 5: as :364, on the cross-machine reopen, where a miss is the reported symptom.
 src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
-src/cli/fuse_fs.c:1947:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
-src/cli/fuse_fs.c:2259:SKIP
-src/cli/fuse_fs.c:3460:SKIP   # close stamp: re-read the row so a chmod during the open survives it
-src/cli/fuse_fs.c:3475:SKIP
-src/cli/fuse_fs.c:3715:SKIP
-src/cli/fuse_fs.c:3787:SKIP
-src/cli/fuse_fs.c:4124:SKIP
-src/cli/fuse_fs.c:4360:SKIP
-src/cli/fuse_fs.c:4448:SKIP
-src/cli/fuse_fs.c:4483:SKIP
-src/cli/fuse_fs.c:4514:SKIP
-src/cli/fuse_fs.c:4741:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
+src/cli/fuse_fs.c:1988:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
+src/cli/fuse_fs.c:2300:SKIP
+src/cli/fuse_fs.c:3628:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3643:SKIP
+src/cli/fuse_fs.c:3883:SKIP
+src/cli/fuse_fs.c:3955:SKIP
+src/cli/fuse_fs.c:4292:SKIP
+src/cli/fuse_fs.c:4582:SKIP
+src/cli/fuse_fs.c:4697:SKIP
+src/cli/fuse_fs.c:4732:SKIP
+src/cli/fuse_fs.c:4763:SKIP
+src/cli/fuse_fs.c:4992:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP
@@ -152,12 +152,12 @@ src/core/vol_read.c:1391:ACTS
 src/core/vol_read.c:1604:ACTS   # vol_read_named: the EXACT name decides. Found -> those are the bytes returned with status 0; absent -> the name is walked as a container path instead
 src/core/vol_read.c:1611:SKIP
 src/core/vol_read.c:1804:ACTS
-src/core/vol_sweep.c:280:SKIP
-src/core/vol_sweep.c:613:ACTS
-src/core/vol_sweep.c:633:ACTS
-src/core/vol_sweep.c:685:ACTS   # WP620 two-way PNG branch: either lane sibling present keeps its codec (a miss runs the lane for the knob's codec)
-src/core/vol_sweep.c:2042:SKIP
-src/core/vol_sweep.c:2121:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
+src/core/vol_sweep.c:287:SKIP
+src/core/vol_sweep.c:620:ACTS
+src/core/vol_sweep.c:640:ACTS
+src/core/vol_sweep.c:692:ACTS   # WP620 two-way PNG branch: either lane sibling present keeps its codec (a miss runs the lane for the knob's codec)
+src/core/vol_sweep.c:2053:SKIP
+src/core/vol_sweep.c:2144:ACTS   # name-snapshot hint: the result decides whether the hint is accepted as this inode's name, so a failed lookup must not be mistaken for a match
 src/core/vol_textzone.c:808:SKIP
 src/core/vol_tier.c:304:SKIP
 src/core/volume.c:1299:SKIP   # reserve scan: direct .ivpack file lookup

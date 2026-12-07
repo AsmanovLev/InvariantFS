@@ -20,7 +20,12 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <time.h>
+#include <stdarg.h>
 #include <sys/statvfs.h>
+#include <sys/statfs.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <ctype.h>
 
 #include "invarifs.h"
@@ -47,6 +52,22 @@ static int g_fold_thread_started = 0;
 static pthread_mutex_t g_fold_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_fold_cv = PTHREAD_COND_INITIALIZER;
 static clockid_t g_fold_clock = CLOCK_REALTIME;
+
+static pthread_t g_sweep_tid;
+static int g_sweep_thread_started = 0;
+static pthread_mutex_t g_sweep_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sweep_cv = PTHREAD_COND_INITIALIZER;
+static clockid_t g_sweep_clock = CLOCK_REALTIME;
+static char g_sweep_req_log[512] = "";
+static struct {
+    int busy;
+    char phase[32];
+    size_t files_done, files_total;
+    long swept, skipped, failed;
+    uint64_t seg_done, seg_total;
+    char cur_file[256];
+    char log_path[512];
+} g_sweep_status = { 0, "idle", 0, 0, 0, 0, 0, 0, 0, "", "" };
 
 static void fuse_fold_unlock_cb(void *ctx)
 {
@@ -82,6 +103,26 @@ static void fuse_fold_stop_and_join(void)
     fuse_fold_wake();
     pthread_join(g_fold_tid, NULL);
     g_fold_thread_started = 0;
+    if (g_vol)
+        vol_bg_abort_clear(g_vol);
+}
+
+static void fuse_sweep_wake(void)
+{
+    pthread_mutex_lock(&g_sweep_mu);
+    pthread_cond_broadcast(&g_sweep_cv);
+    pthread_mutex_unlock(&g_sweep_mu);
+}
+
+static void fuse_sweep_stop_and_join(void)
+{
+    if (!g_sweep_thread_started)
+        return;
+    if (g_vol)
+        vol_bg_abort(g_vol);
+    fuse_sweep_wake();
+    pthread_join(g_sweep_tid, NULL);
+    g_sweep_thread_started = 0;
     if (g_vol)
         vol_bg_abort_clear(g_vol);
 }
@@ -2864,41 +2905,176 @@ static void sweep_rollback_warning(const char *img, const char *mnt)
  * There is no second arm: the  save point above is the only window this
  * build has. The coarse WP21 sweep checkpoint it replaced had no writer,
  * so there was never a  path to it. */
+static int fuse_sweep_stop_cb(void *ctx)
+{
+    (void)ctx;
+    return g_shutdown != 0;
+}
+
+static void fuse_sweep_progress_cb(uint64_t seg_done, uint64_t seg_total,
+                                   void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g_sweep_mu);
+    g_sweep_status.seg_done = seg_done;
+    g_sweep_status.seg_total = seg_total;
+    pthread_mutex_unlock(&g_sweep_mu);
+}
+
+static const vol_sweep_lock_ops g_fuse_sweep_lock_ops = {
+    fuse_fold_unlock_cb,
+    fuse_fold_lock_cb,
+    fuse_sweep_stop_cb,
+    fuse_sweep_progress_cb,
+    NULL
+};
+
+static FILE *invf_sweep_open_log(const char *req_path, char *used_path,
+                                 size_t used_cap)
+{
+    const char *candidates[2];
+    int nc = 0;
+    if (used_path && used_cap) used_path[0] = '\0';
+    if (req_path && req_path[0] == '/')
+        candidates[nc++] = req_path;
+    candidates[nc++] = "/run/invfs-sweep.log";
+    for (int i = 0; i < nc; i++) {
+        const char *p = candidates[i];
+        char dir[512];
+        const char *slash = strrchr(p, '/');
+        struct statfs sfs;
+        if (!slash) continue;
+        size_t dlen = (size_t)(slash - p);
+        if (dlen == 0) {
+            snprintf(dir, sizeof dir, "/");
+        } else if (dlen < sizeof dir) {
+            memcpy(dir, p, dlen);
+            dir[dlen] = '\0';
+        } else {
+            continue;
+        }
+        /* Refuse paths on any FUSE mount (0x65735546) so writing logs from
+         * inside the daemon cannot deadlock on our own mountpoint. */
+        if (statfs(dir, &sfs) != 0 || (uint64_t)sfs.f_type == 0x65735546ULL)
+            continue;
+        int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+        if (fd < 0) continue;
+        FILE *fp = fdopen(fd, "a");
+        if (!fp) { close(fd); continue; }
+        setvbuf(fp, NULL, _IOLBF, 0);
+        if (used_path && used_cap)
+            snprintf(used_path, used_cap, "%s", p);
+        return fp;
+    }
+    return NULL;
+}
+
+static void sweep_log_printf(FILE *logf, const char *fmt, ...)
+{
+    va_list ap1, ap2;
+    va_start(ap1, fmt);
+    va_copy(ap2, ap1);
+    vfprintf(stderr, fmt, ap1);
+    if (logf) {
+        vfprintf(logf, fmt, ap2);
+    }
+    va_end(ap2);
+    va_end(ap1);
+}
+
+static void sweep_status_set(int busy, const char *phase, size_t done,
+                             size_t total, long swept, long skipped,
+                             long failed, const char *cur_file,
+                             const char *log_path)
+{
+    pthread_mutex_lock(&g_sweep_mu);
+    g_sweep_status.busy = busy;
+    if (phase) snprintf(g_sweep_status.phase, sizeof g_sweep_status.phase, "%s", phase);
+    g_sweep_status.files_done = done;
+    g_sweep_status.files_total = total;
+    g_sweep_status.swept = swept;
+    g_sweep_status.skipped = skipped;
+    g_sweep_status.failed = failed;
+    if (cur_file)
+        snprintf(g_sweep_status.cur_file, sizeof g_sweep_status.cur_file, "%s", cur_file);
+    else if (!busy)
+        g_sweep_status.cur_file[0] = '\0';
+    if (log_path)
+        snprintf(g_sweep_status.log_path, sizeof g_sweep_status.log_path, "%s", log_path);
+    if (!busy) {
+        g_sweep_status.seg_done = 0;
+        g_sweep_status.seg_total = 0;
+    }
+    pthread_mutex_unlock(&g_sweep_mu);
+}
+
 static void invf_sweep_worker(int full_pass)
 {
     uint64_t *ids = NULL;
     size_t cap = 0, n = 0, found = 0, i;
     long swept = 0, skipped = 0, failed = 0;
     int complete;
-    /* WP-NAME-SNAPSHOT: the pass's id -> path map, built once below and
-     * freed at the end. NULL when the walk could not finish, in which case
-     * every candidate falls back to the per-inode reverse walk it used
-     * before this existed. */
+    FILE *logf = NULL;
+    char req_log[512], used_log[512];
     vol_name_index *sweep_names = NULL;
     const char *tag = full_pass ? "watermark" : "manual";
     CD_SET(full_pass ? "fuse-watermark" : "fuse-manual");
 
+    pthread_mutex_lock(&g_sweep_mu);
+    snprintf(req_log, sizeof req_log, "%s", g_sweep_req_log);
+    pthread_mutex_unlock(&g_sweep_mu);
+    logf = invf_sweep_open_log(req_log, used_log, sizeof used_log);
+    sweep_status_set(1, "starting", 0, 0, 0, 0, 0, "", used_log);
+
     pthread_mutex_lock(&g_io_lock);
-    if (!g_vol) { pthread_mutex_unlock(&g_io_lock); free(ids); return; }
+    if (!g_vol) {
+        pthread_mutex_unlock(&g_io_lock);
+        sweep_status_set(0, "idle", 0, 0, 0, 0, 0, "", used_log);
+        if (logf) fclose(logf);
+        free(ids);
+        return;
+    }
     if (vol_pending_count(g_vol) > 0) {
-        /* WP-NAME-SNAPSHOT: one walk for the whole drain run. The drain is
-         * chunked (one entry per lock hold), so without this each entry's
-         * name lookup was its own walk of the entire namespace -- inside
-         * g_io_lock, on the daemon's tick. The map is a hint: every entry
-         * is re-proved against the live tree before its name is used. */
         vol_name_index *pend_names = NULL;
         (void)vol_name_index_build(g_vol, &pend_names);
         vol_heat_sweep_begin(g_vol);
+        sweep_status_set(1, "pending", 0, vol_pending_count(g_vol), 0, 0, 0, "", used_log);
         while (g_vol && !g_shutdown && vol_pending_count(g_vol) > 0) {
-            vol_sweep_pending_cap_ex(g_vol, 1, pend_names);
+            vol_sweep_pending_cap_mt(g_vol, 1, pend_names, &g_fuse_sweep_lock_ops);
             pthread_mutex_unlock(&g_io_lock);
             usleep(500);
             pthread_mutex_lock(&g_io_lock);
         }
         if (g_vol) vol_sweep_pending_finish(g_vol);
         vol_name_index_free(pend_names);
-        if (!g_vol || g_shutdown) { pthread_mutex_unlock(&g_io_lock); free(ids); return; }
+        if (!g_vol || g_shutdown) {
+            pthread_mutex_unlock(&g_io_lock);
+            sweep_status_set(0, "aborted", 0, 0, 0, 0, 0, "", used_log);
+            if (logf) fclose(logf);
+            free(ids);
+            return;
+        }
     }
+    if (g_vol && vol_retire_deferred_count(g_vol) > 0) {
+        size_t def_n = vol_retire_deferred_count(g_vol);
+        sweep_status_set(1, "reclaim_deferred", 0, 0, 0, 0, 0, "", used_log);
+        sweep_log_printf(logf, "[sweep] draining %zu deferred retire record(s) (lock-split)...\n", def_n);
+        if (vol_retire_drain_deferred_mt(g_vol, &g_fuse_sweep_lock_ops) == 0) {
+            (void)vol_flush(g_vol);
+            sweep_log_printf(logf, "[sweep] deferred retire drain complete (free_blocks=%llu)\n",
+                             (unsigned long long)vol_count_free(g_vol));
+        } else {
+            sweep_log_printf(logf, "[sweep] deferred retire drain incomplete or aborted\n");
+        }
+        if (!g_vol || g_shutdown) {
+            pthread_mutex_unlock(&g_io_lock);
+            sweep_status_set(0, "aborted", 0, 0, 0, 0, 0, "", used_log);
+            if (logf) fclose(logf);
+            free(ids);
+            return;
+        }
+    }
+    sweep_status_set(1, "collect", 0, 0, 0, 0, 0, "", used_log);
     /* F9-worker: no capture here. An earlier shape armed the window (K=1
      * drop + capture + reclaim) and even ran the heat decay before the
      * list was validated, so every refuse path below -- capture-failed
@@ -2960,16 +3136,14 @@ static void invf_sweep_worker(int full_pass)
                     "below would rewrite only a subset of it.\n", tag, n);
         }
         if (!full_pass) {
-            /* Fail closed, the same rule the save-point capture follows
-             * above: the operator asked for this in the foreground, a
-             * subset is not what they asked for, and the volume is
-             * unchanged. Say what would actually collect it all. */
-            fprintf(stderr,
+            sweep_log_printf(logf,
                     "[%s] REFUSING the pass (the volume is unchanged). Sweep "
                     "it offline instead -- invf-sweep on the unmounted image "
                     "grows its list the same way and has no memory ceiling "
                     "here.\n", tag);
             pthread_mutex_unlock(&g_io_lock);
+            sweep_status_set(0, "refused", 0, 0, 0, 0, 0, "", used_log);
+            if (logf) fclose(logf);
             free(ids);
             return;
         }
@@ -2997,33 +3171,35 @@ static void invf_sweep_worker(int full_pass)
                         (unsigned long long)sp.base_root,
                         (unsigned long long)sp.delta_end);
             if (spt0_verify_live(g_vol) != 0) {
-                fprintf(stderr, "[%s] save point capture did not land "
+                sweep_log_printf(logf, "[%s] save point capture did not land "
                                 "(re-read mismatch); REFUSING the pass "
                                 "(the volume is unchanged)\n", tag);
                 (void)spt0_drop(g_vol);
                 pthread_mutex_unlock(&g_io_lock);
+                sweep_status_set(0, "refused", 0, 0, 0, 0, 0, "", used_log);
+                if (logf) fclose(logf);
                 free(ids);
                 return;
             }
             if (!full_pass)
-                /* WP134: the operator asked for this pass in the
-                 * foreground, so tell them -- before any rewrite, while
-                 * it is still true -- how to take it back. */
                 sweep_rollback_warning(g_img_path, g_mnt_path);
         } else {
-            fprintf(stderr, "[%s] save point capture failed; %s\n", tag,
+            sweep_log_printf(logf, "[%s] save point capture failed; %s\n", tag,
                     full_pass ? "sweeping without one"
                               : "REFUSING the pass (the volume is unchanged)");
             if (!full_pass) {
                 /* fail closed: no window, no rewrite */
                 pthread_mutex_unlock(&g_io_lock);
+                sweep_status_set(0, "refused", 0, 0, 0, 0, 0, "", used_log);
+                if (logf) fclose(logf);
                 free(ids);
                 return;
             }
         }
     }
-    fprintf(stderr, "[sweep] %s pass started: %zu files%s\n", tag, n,
+    sweep_log_printf(logf, "[sweep] %s pass started: %zu files%s\n", tag, n,
             complete ? "" : " (PARTIAL -- see INCOMPLETE above)");
+    sweep_status_set(1, "sweep", 0, n, 0, 0, 0, "", used_log);
     if (full_pass) {
         vol_heat_sweep_begin(g_vol);   /* one decay pass per sweep run */
         /* WP-NAME-SNAPSHOT: the candidate names came back from the collect
@@ -3036,37 +3212,25 @@ static void invf_sweep_worker(int full_pass)
     }
     for (i = 0; i < n; i++) {
         int rc;
+        char cur_nm[256] = "";
         if (g_shutdown || !g_vol) break;
         if (full_pass) {
-            /* the daemon's own driver (same as the pending drain):
-             * policy/pack-aware -- the plain vol_sweep_file floor defers
-             * everything on small images (WP16b margin) and would never
-             * relieve the watermark's pressure */
             char nm[256];
-            /* WP135: == 1, and -1 counted as a FAILURE. The name lookup
-             * now reports a walk that stopped as -1 rather than 0; truthiness
-             * would have handed that -1 to vol_sweep_one together with an
-             * empty name, and "skipped" would have told the operator the
-             * file was deleted between collect and sweep. It was not. */
-            /* WP-NAME-SNAPSHOT: the collect-time name is a hint, used only
-             * once it still resolves to this id (see the helper); a rename
-             * during the pass falls back to the fresh reverse walk. */
             int nrc = vol_sweep_name_of_hint(g_vol, ids[i],
                                              sweep_names
                                                  ? vol_name_index_get(sweep_names, ids[i])
                                                  : NULL,
                                              nm, sizeof nm);
             if (nrc == 1) {
-                /* WP-IO-LOCK: the span this thread holds g_io_lock for. The
-                 * counters compile out; the call is the shipped one. */
+                snprintf(cur_nm, sizeof cur_nm, "%s", nm);
+                sweep_status_set(1, "sweep", i, n, swept, skipped, failed, cur_nm, used_log);
                 uint64_t st0 = INVFS_PERF_NOW_NS();
                 uint64_t sd;
-                rc = vol_sweep_one(g_vol, ids[i], nm);
+                rc = vol_sweep_one_mt(g_vol, ids[i], nm, &g_fuse_sweep_lock_ops);
                 sd = INVFS_PERF_NOW_NS() - st0;
                 INVFS_PERF_ADD(PERF_SWEEP_FILE_CALLS, 1);
                 INVFS_PERF_ADD(PERF_SWEEP_FILE_NS, sd);
                 INVFS_PERF_MAX(PERF_SWEEP_FILE_MAX_NS, sd);
-                /* one rc: 0 = nothing to do, >0 = swept/deferred, <0 = err */
                 if (rc > 0)       { swept++;   }
                 else if (rc == 0) { skipped++; }
                 else              { failed++; }
@@ -3076,9 +3240,11 @@ static void invf_sweep_worker(int full_pass)
                 failed++;   /* the namespace could not be read for this inode */
             }
         } else {
+            snprintf(cur_nm, sizeof cur_nm, "ino:%llu", (unsigned long long)ids[i]);
+            sweep_status_set(1, "sweep", i, n, swept, skipped, failed, cur_nm, used_log);
             uint64_t st0 = INVFS_PERF_NOW_NS();
             uint64_t sd;
-            rc = vol_sweep_file(g_vol, ids[i]);
+            rc = vol_sweep_file_mt(g_vol, ids[i], &g_fuse_sweep_lock_ops);
             sd = INVFS_PERF_NOW_NS() - st0;
             INVFS_PERF_ADD(PERF_SWEEP_FILE_CALLS, 1);
             INVFS_PERF_ADD(PERF_SWEEP_FILE_NS, sd);
@@ -3087,8 +3253,8 @@ static void invf_sweep_worker(int full_pass)
             else if (rc == 1) { skipped++; }
             else              { failed++; }
         }
-        if ((i+1) % 250 == 0)
-            fprintf(stderr, "[sweep] %zu/%zu done=%ld skip=%ld fail=%ld\n",
+        if ((i+1) % 250 == 0 || i + 1 == n)
+            sweep_log_printf(logf, "[sweep] %zu/%zu done=%ld skip=%ld fail=%ld\n",
                     i+1, n, swept, skipped, failed);
         pthread_mutex_unlock(&g_io_lock);
         usleep(500);                       /* let the system breathe */
@@ -3101,27 +3267,13 @@ static void invf_sweep_worker(int full_pass)
         vol_flush(g_vol);
     }
     pthread_mutex_unlock(&g_io_lock);
-    /* WP-fuse-sweep-inode-cap: the two counts the operator needs, and the
-     * marker that says whether they are the same number.
-     *
-     * `found` is what the collection walk saw on the volume; `files` is what
-     * this pass actually had a list entry for and therefore swept. On a
-     * complete collect they are equal by construction -- the growing
-     * collector only returns success when found == files -- so the line
-     * states the identity rather than leaving it implied. On a short collect
-     * they differ, found is a LOWER BOUND (the walk stops one entry past the
-     * cap), and the line says PARTIAL so the pass cannot be read as a
-     * clean one. swept+skipped+failed is the per-file disposition and
-     * reconciles against `files` (the loop breaks early only on g_shutdown).
-     *
-     * This is the checkable form: `files`, `swept+skipped+failed` and
-     * `found` are all in one line, and a truncated pass is the only way to
-     * see them disagree. */
-    fprintf(stderr,
+    sweep_log_printf(logf,
             "[sweep] DONE found=%zu files=%zu swept=%ld skipped=%ld "
             "failed=%ld%s\n",
             found, n, swept, skipped, failed,
             (complete && found == n) ? "" : " INCOMPLETE");
+    sweep_status_set(0, g_shutdown ? "aborted" : "done", n, n, swept, skipped, failed, "", used_log);
+    if (logf) fclose(logf);
     vol_name_index_free(sweep_names);
     free(ids);
 }
@@ -3182,6 +3334,10 @@ static void *fuse_sweep_thread(void *arg)
     (void)arg;
     signal(SIGUSR1, on_sweep_signal);
     install_mem_trace_signal();
+#if defined(__linux__) && defined(SYS_ioprio_set)
+    /* Keep background sweep at IDLE disk priority (class 3) on HDDs. */
+    (void)syscall(SYS_ioprio_set, 1, 0, (3 << 13));
+#endif
     const char *iv = getenv("INVFS_SWEEP_INTERVAL");
     /* Default -1: never swept automatically. 0 = always sweep on every tick.
      * >0 = sweep periodically every N seconds. */
@@ -3250,7 +3406,19 @@ static void *fuse_sweep_thread(void *arg)
         pthread_mutex_unlock(&g_io_lock);
     }
     for (;;) {
-        sleep(1);
+        struct timespec now, wait_until;
+        pthread_mutex_lock(&g_sweep_mu);
+        if (g_shutdown) {
+            pthread_mutex_unlock(&g_sweep_mu);
+            break;
+        }
+        if (!g_sweep_now) {
+            clock_gettime(g_sweep_clock, &now);
+            wait_until = now;
+            wait_until.tv_sec += 1;
+            pthread_cond_timedwait(&g_sweep_cv, &g_sweep_mu, &wait_until);
+        }
+        pthread_mutex_unlock(&g_sweep_mu);
         if (g_shutdown) break;
         if (g_mem_trace_now) {
             g_mem_trace_now = 0;
@@ -4237,30 +4405,41 @@ static int invf_getxattr(const char *path, const char *name, char *value,
      * (RAM counters / bitmap pass); the sweep trigger is ROOT ONLY
      * (a background sweep is an administrative action). */
     if (strcmp(path, "/") == 0 && strcmp(name, "user.invfs") == 0) {
-        char buf[768];
+        char buf[1536];
         int n;
         invfs_spt0 sp;
         int live = 0;
+        char phase[32];
+        size_t sdone, stotal;
+        pthread_mutex_lock(&g_sweep_mu);
+        snprintf(phase, sizeof phase, "%s", g_sweep_status.phase);
+        sdone = g_sweep_status.files_done;
+        stotal = g_sweep_status.files_total;
+        pthread_mutex_unlock(&g_sweep_mu);
         pthread_mutex_lock(&g_io_lock);
         table_stage_flush_locked();
-        /* WP134: a rollback window nobody can see is useless. `savepoint=`
-         * is the operator's proof that a sweep armed one -- the offline
-         * invf-sweep, the watermark pass and the USR1/xattr pass all leave
-         * it live. Read-only: spt0_info() just reads the loaded SPT0. */
         live = g_vol ? spt0_info(g_vol, &sp) : 0;
         n = snprintf(buf, sizeof buf,
                      "volume=%s\n"
                      "entries=%d\n"
                      "free_blocks=%llu\n"
                      "pending_sweep=%llu\n"
+                     "deferred_retire=%zu\n"
                      "sweep_busy=%d\n"
+                     "sweep_phase=%s\n"
+                     "sweep_done=%zu\n"
+                     "sweep_total=%zu\n"
                      "savepoint=%s\n"
                      "savepoint_base_root=%llu\n"
                      "savepoint_delta_end=%llu\n",
                      g_img_path, g_nentries,
                      (unsigned long long)(g_vol ? vol_count_free(g_vol) : 0),
                      (unsigned long long)(g_vol ? vol_pending_count(g_vol) : 0),
+                     g_vol ? vol_retire_deferred_count(g_vol) : 0,
                      g_sweep_busy,
+                     phase,
+                     sdone,
+                     stotal,
                      live ? "live" : "none",
                      (unsigned long long)(live ? sp.base_root : 0),
                      (unsigned long long)(live ? sp.delta_end : 0));
@@ -4270,35 +4449,72 @@ static int invf_getxattr(const char *path, const char *name, char *value,
         memcpy(value, buf, (size_t)n + 1);
         return n;
     }
-    /* hot population counters: maintained incrementally by the index,
-     * seeded automatically by the open scan. O(1) read here; the only
-     * non-trivial part is a 256KiB bitmap pass for per-zone usage.
-     * WP-DZ: the raw/shadow_used_bytes numbers are per-REGION (the
-     * advisory extents -- exactly the view the WP23/WP26 pressure ladder
-     * reads); per-CONTENT-CLASS physical usage is the offline walk in
-     * vol_compute_stats (invf-stats). */
+    if (strcmp(path, "/") == 0 && strcmp(name, "user.invfs.sweep_status") == 0) {
+        char buf[1536];
+        int n;
+        pthread_mutex_lock(&g_sweep_mu);
+        n = snprintf(buf, sizeof buf,
+                     "busy=%d\n"
+                     "phase=%s\n"
+                     "files_done=%zu\n"
+                     "files_total=%zu\n"
+                     "swept=%ld\n"
+                     "skipped=%ld\n"
+                     "failed=%ld\n"
+                     "seg_done=%llu\n"
+                     "seg_total=%llu\n"
+                     "cur_file=%s\n"
+                     "log_path=%s\n"
+                     "deferred_retire=%zu\n",
+                     g_sweep_status.busy,
+                     g_sweep_status.phase,
+                     g_sweep_status.files_done,
+                     g_sweep_status.files_total,
+                     g_sweep_status.swept,
+                     g_sweep_status.skipped,
+                     g_sweep_status.failed,
+                     (unsigned long long)g_sweep_status.seg_done,
+                     (unsigned long long)g_sweep_status.seg_total,
+                     g_sweep_status.cur_file,
+                     g_sweep_status.log_path,
+                     g_vol ? vol_retire_deferred_count(g_vol) : 0);
+        pthread_mutex_unlock(&g_sweep_mu);
+        if (n < 0 || (size_t)n >= sizeof buf) n = sizeof buf - 1;
+        if (!value || size == 0) return n;
+        if ((size_t)n + 1 > size) return -ERANGE;
+        memcpy(value, buf, (size_t)n + 1);
+        return n;
+    }
     if (strcmp(path, "/") == 0 && strcmp(name, "user.invfs.stats") == 0) {
         char buf[2048];
         int n;
-        const invfs_superblock *sb;
+        uint64_t rf = 0, rt = 0, sf = 0, st = 0;
         uint64_t raw_used = 0, shadow_used = 0;
+        uint64_t raw_total_bytes = 0, raw_free_bytes = 0;
+        uint64_t shadow_total_bytes = 0, shadow_free_bytes = 0;
+        int raw_spilled = 0;
+        size_t def_ret = 0;
         pthread_mutex_lock(&g_io_lock);
         if (!g_vol) { pthread_mutex_unlock(&g_io_lock); return -EIO; }
-        sb = vol_sb(g_vol);
-        raw_used = vol_zone_used_bytes(g_vol, sb->raw_zone_start,
-                                       sb->raw_zone_start + sb->raw_zone_blocks);
-        shadow_used = vol_zone_used_bytes(g_vol, sb->shadow_zone_start,
-                                          sb->shadow_zone_start + sb->shadow_zone_blocks);
+        if (vol_zone_free(g_vol, &rf, &rt, &sf, &st) == 0) {
+            raw_total_bytes = rt * INVFS_BLOCK_SIZE;
+            raw_free_bytes = rf * INVFS_BLOCK_SIZE;
+            raw_used = (rt > rf) ? (rt - rf) * INVFS_BLOCK_SIZE : 0;
+            shadow_total_bytes = st * INVFS_BLOCK_SIZE;
+            shadow_free_bytes = sf * INVFS_BLOCK_SIZE;
+            shadow_used = (st > sf) ? (st - sf) * INVFS_BLOCK_SIZE : 0;
+            raw_spilled = (rt > 0 && rf == 0) ? 1 : 0;
+        }
+        def_ret = vol_retire_deferred_count(g_vol);
         uint64_t hfiles, hdirs, htombs, hlogic;
         vol_hot_counters(g_vol, &hfiles, &hdirs, &htombs, &hlogic);
-        /* WP625: the in-process opt-in choice is recorded here (the
-         * daemon's stdout is /dev/null under fuse_daemonize, so xattrs
-         * are the only place this decision is visible). Route counters
-         * show whether the pilot actually served anything in-process. */
         n = snprintf(buf, sizeof buf,
                 "files=%llu\ndirs=%llu\ntombstones=%llu\n"
                 "logical_bytes=%llu\n"
                 "raw_used_bytes=%llu\nshadow_used_bytes=%llu\n"
+                "raw_total_bytes=%llu\nraw_free_bytes=%llu\nraw_spilled=%d\n"
+                "shadow_total_bytes=%llu\nshadow_free_bytes=%llu\n"
+                "deferred_retire=%zu\n"
                 "free_blocks=%llu\n"
                 "photo_codec=%s\n"
                 "inprocess_allow=%s\n"
@@ -4311,6 +4527,12 @@ static int invf_getxattr(const char *path, const char *name, char *value,
                 (unsigned long long)hlogic,
                 (unsigned long long)raw_used,
                 (unsigned long long)shadow_used,
+                (unsigned long long)raw_total_bytes,
+                (unsigned long long)raw_free_bytes,
+                raw_spilled,
+                (unsigned long long)shadow_total_bytes,
+                (unsigned long long)shadow_free_bytes,
+                def_ret,
                 (unsigned long long)vol_count_free(g_vol),
                 invfs_photo_codec_nbli() ? "nbli" : "jxl",
                 invfs_inproc_allow_spec(),
@@ -4412,7 +4634,34 @@ static int invf_setxattr(const char *path, const char *name,
         acreds_get(&c);
         if (!c.bypass) return -EPERM;
         if (!vol_write_enabled(g_vol)) return -EROFS;
+        {
+            char spec[512] = "";
+            if (value && size > 0) {
+                size_t cl = size < sizeof(spec) - 1 ? size : sizeof(spec) - 1;
+                memcpy(spec, value, cl);
+                spec[cl] = '\0';
+                while (cl > 0 && (spec[cl - 1] == '\n' || spec[cl - 1] == '\r'))
+                    spec[--cl] = '\0';
+            }
+            const char *lp = NULL;
+            if (strncmp(spec, "1:", 2) == 0 && spec[2] == '/')
+                lp = spec + 2;
+            else if (spec[0] == '/')
+                lp = spec;
+            if (lp && g_mnt_path[0] == '/') {
+                size_t ml = strlen(g_mnt_path);
+                while (ml > 1 && g_mnt_path[ml - 1] == '/') ml--;
+                if (ml > 1 && strncmp(lp, g_mnt_path, ml) == 0 &&
+                    (lp[ml] == '/' || lp[ml] == '\0'))
+                    return -EINVAL;
+            }
+            pthread_mutex_lock(&g_sweep_mu);
+            if (lp) snprintf(g_sweep_req_log, sizeof g_sweep_req_log, "%s", lp);
+            else    g_sweep_req_log[0] = '\0';
+            pthread_mutex_unlock(&g_sweep_mu);
+        }
         g_sweep_now = 1;
+        fuse_sweep_wake();
         fprintf(stderr, "[sweep] triggered via xattr\n");
         return 0;
     }
@@ -4533,9 +4782,11 @@ static void invf_destroy(void *private_data)
 {
     (void)private_data;
     g_shutdown = 1;
+    fuse_sweep_stop_and_join();
     fuse_fold_stop_and_join();
     pthread_mutex_lock(&g_io_lock);
     if (g_vol) {
+        vol_set_skip_close_rebuild(g_vol, 1);
         vol_close(g_vol);   /* flush + journal compact + sb CLEAN */
         g_vol = NULL;
         fprintf(stderr, "invf: volume closed cleanly\n");
@@ -5548,9 +5799,18 @@ int main(int argc, char *argv[])
         signal(SIGUSR1, on_sweep_signal);
         install_mem_trace_signal();
         {
-            pthread_t tid;
-            if (pthread_create(&tid, NULL, fuse_sweep_thread, NULL) == 0) {
-                pthread_detach(tid);
+            {
+                pthread_condattr_t sattr;
+                if (pthread_condattr_init(&sattr) == 0) {
+                    if (pthread_condattr_setclock(&sattr, CLOCK_MONOTONIC) == 0 &&
+                        pthread_cond_init(&g_sweep_cv, &sattr) == 0) {
+                        g_sweep_clock = CLOCK_MONOTONIC;
+                    }
+                    pthread_condattr_destroy(&sattr);
+                }
+            }
+            if (pthread_create(&g_sweep_tid, NULL, fuse_sweep_thread, NULL) == 0) {
+                g_sweep_thread_started = 1;
             } else {
                 fprintf(stderr,
                         "invf: FATAL: cannot start the background sweep "
@@ -5562,7 +5822,7 @@ int main(int argc, char *argv[])
                 fuse_remove_signal_handlers(se);
                 fuse_unmount(f);
                 fuse_destroy(f);
-                if (g_vol) { g_shutdown = 1; vol_close(g_vol); g_vol = NULL; }
+                if (g_vol) { g_shutdown = 1; vol_set_skip_close_rebuild(g_vol, 1); vol_close(g_vol); g_vol = NULL; }
                 return 1;
             }
             {
@@ -5610,7 +5870,9 @@ int main(int argc, char *argv[])
         /* fallback: if .destroy never ran (early failure), still close */
         if (g_vol) {
             g_shutdown = 1;
+            fuse_sweep_stop_and_join();
             fuse_fold_stop_and_join();
+            vol_set_skip_close_rebuild(g_vol, 1);
             vol_close(g_vol);
             g_vol = NULL;
         }

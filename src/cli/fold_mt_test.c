@@ -55,6 +55,81 @@ static uint8_t g_big_addr[INVFS_RECIPE_ADDR_LEN];
 static uint8_t g_conc_file_buf[140000];
 static int g_conc_ok = 0;
 
+static int g_sw_unlocked_done = 0;
+static int g_sw_conc_write_ok = 0;
+static int g_sw_mode = 0; /* 0 = concurrent other-file write, 1 = mutate active inode */
+static const uint8_t *g_sw_new_buf = NULL;
+static size_t g_sw_new_len = 0;
+static int g_sw_mutated_ok = 0;
+
+static void *sw_other_writer(void *arg)
+{
+    invfs_wsession *ws = NULL;
+    uint8_t small[4096];
+    (void)arg;
+    memset(small, 0x5A, sizeof small);
+    pthread_mutex_lock(&g_test_lock);
+    if (vol_write_begin(g_v, "fg_during_sweep.bin", 0, &ws) && ws) {
+        if (vol_write_range(ws, 0, small, sizeof small) == 0 &&
+            vol_write_commit(ws) == 0)
+            g_sw_conc_write_ok = 1;
+        vol_write_abort(ws);
+    }
+    pthread_mutex_unlock(&g_test_lock);
+    return NULL;
+}
+
+static void *sw_active_mutator(void *arg)
+{
+    invfs_wsession *ws = NULL;
+    (void)arg;
+    pthread_mutex_lock(&g_test_lock);
+    if (vol_write_begin(g_v, "sw_target.bin", 0, &ws) && ws) {
+        if (vol_write_range(ws, 0, g_sw_new_buf, g_sw_new_len) == 0 &&
+            vol_write_commit(ws) == 0)
+            g_sw_mutated_ok = 1;
+        vol_write_abort(ws);
+    }
+    pthread_mutex_unlock(&g_test_lock);
+    return NULL;
+}
+
+static void sw_test_unlock(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_unlock(&g_test_lock);
+}
+
+static void sw_test_lock(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g_test_lock);
+}
+
+static int sw_test_stop(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static void sw_test_progress(uint64_t seg_done, uint64_t seg_total, void *ctx)
+{
+    (void)seg_done; (void)seg_total; (void)ctx;
+    if (g_sw_mode == 0 && !g_sw_unlocked_done) {
+        pthread_t th;
+        g_sw_unlocked_done = 1;
+        /* If lock-split failed to release g_test_lock, sw_other_writer deadlocks here. */
+        if (pthread_create(&th, NULL, sw_other_writer, NULL) == 0)
+            pthread_join(th, NULL);
+    } else if (g_sw_mode == 1 && !g_sw_unlocked_done) {
+        pthread_t th;
+        g_sw_unlocked_done = 1;
+        /* Mutate the same inode while sweep is mid-batch with lock released. */
+        if (pthread_create(&th, NULL, sw_active_mutator, NULL) == 0)
+            pthread_join(th, NULL);
+    }
+}
+
 static void *concurrent_writer(void *arg)
 {
     uint64_t alloc_pba;
@@ -299,6 +374,140 @@ int main(int argc, char **argv)
        "invf-fold left delta=0 on reopen");
     ok(g_v && vol_inode_alloc(g_v) == 310,
        "vol_inode_alloc skips dirents/recipes and recovers 310");
+
+    /* Part B: lock-split vol_sweep_file_mt + deferred lazy_reclaim unlink test */
+    if (g_v) { vol_close(g_v); g_v = NULL; }
+    {
+        char swimg[512];
+        size_t big_sz = 9u * 1024u * 1024u; /* 144 segments (> SWEEP_BATCH_SIZE 128) */
+        uint8_t *big1 = (uint8_t *)malloc(big_sz);
+        uint8_t *big2 = (uint8_t *)malloc(big_sz);
+        uint8_t *rb = NULL;
+        size_t rbl = 0;
+        invfs_wsession *ws = NULL;
+        uint64_t ino_sw = 0, free_before = 0, free_after_drain = 0;
+        const vol_sweep_lock_ops sw_ops = {
+            sw_test_unlock, sw_test_lock, sw_test_stop, sw_test_progress, NULL
+        };
+        ok(big1 != NULL && big2 != NULL, "allocate sweep_mt buffers");
+        if (big1 && big2) {
+            for (size_t k = 0; k < big_sz; k++) {
+                big1[k] = (uint8_t)((k / 4096u + k) & 0xFFu);
+                big2[k] = (uint8_t)(0xA5u ^ ((k / 1024u) & 0xFFu));
+            }
+            snprintf(swimg, sizeof swimg, "%s/invf-sweep_mt_test.img", dir);
+            snprintf(cmd, sizeof cmd, "%s/bin/invf-mkfs %s 64 >/dev/null 2>&1",
+                     getenv("PWD") ? getenv("PWD") : ".", swimg);
+            ok(system(cmd) == 0, "mkfs 64M sweep_mt volume");
+            setenv("INVFS_LAZY_RECLAIM", "1", 1);
+            setenv("INVFS_SWEEP_MAX_FILE", "1048576", 1);
+            g_v = vol_open(swimg, &err);
+            ok(g_v != NULL, "open sweep_mt volume with lazy_reclaim=1");
+            if (g_v) {
+                free_before = vol_count_free(g_v);
+                int w1 = (vol_write_begin(g_v, "sw_target.bin", 0, &ws) && ws &&
+                          vol_write_range(ws, 0, big1, big_sz) == 0 &&
+                          vol_write_commit(ws) == 0);
+                vol_write_abort(ws);
+                ok(w1, "write 9 MiB RAW target for lock-split sweep");
+                ok(vol_find_rc(g_v, "sw_target.bin", &ino_sw) == 1 && ino_sw != 0,
+                   "locate sw_target.bin inode");
+
+                /* Test B1: concurrent foreground write acquires g_test_lock mid-sweep */
+                g_sw_mode = 0;
+                g_sw_unlocked_done = 0;
+                g_sw_conc_write_ok = 0;
+                pthread_mutex_lock(&g_test_lock);
+                int src1 = vol_sweep_file_mt(g_v, ino_sw, &sw_ops);
+                pthread_mutex_unlock(&g_test_lock);
+                ok(src1 == 0, "lock-split sweep completes cleanly (rc=0)");
+                ok(g_sw_unlocked_done && g_sw_conc_write_ok,
+                   "foreground writer acquired lock during sweep batches");
+                ok(vol_read_named(g_v, "sw_target.bin", &rb, &rbl) == 0 &&
+                   rbl == big_sz && memcmp(rb, big1, big_sz) == 0,
+                   "swept 9 MiB file stays byte-identical");
+                free(rb); rb = NULL;
+
+                /* Test B2: concurrent mutation of the active inode aborts draft safely */
+                ws = NULL;
+                int w2 = (vol_write_begin(g_v, "sw_abort.bin", 0, &ws) && ws &&
+                          vol_write_range(ws, 0, big1, big_sz) == 0 &&
+                          vol_write_commit(ws) == 0);
+                vol_write_abort(ws);
+                ok(w2, "write 9 MiB sw_abort.bin in RAW");
+                uint64_t ino_ab = 0;
+                ok(vol_find_rc(g_v, "sw_abort.bin", &ino_ab) == 1 && ino_ab != 0,
+                   "locate sw_abort.bin");
+                /* Rename sw_target.bin -> sw_target_done.bin, write sw_abort -> test mutation */
+                g_sw_mode = 1;
+                g_sw_unlocked_done = 0;
+                g_sw_mutated_ok = 0;
+                g_sw_new_buf = big2;
+                g_sw_new_len = big_sz;
+                /* Recreate sw_target.bin as RAW so sweep actually runs batches. */
+                ws = NULL;
+                ok(vol_unlink(g_v, "sw_target.bin") == 0 &&
+                   vol_write_begin(g_v, "sw_target.bin", 0, &ws) && ws &&
+                   vol_write_range(ws, 0, big1, big_sz) == 0 &&
+                   vol_write_commit(ws) == 0,
+                   "reset sw_target.bin to RAW for abort race test");
+                vol_write_abort(ws);
+                uint64_t ino_t2 = 0;
+                ok(vol_find_rc(g_v, "sw_target.bin", &ino_t2) == 1 && ino_t2 != 0,
+                   "relocate sw_target.bin inode");
+                pthread_mutex_lock(&g_test_lock);
+                int src2 = vol_sweep_file_mt(g_v, ino_t2, &sw_ops);
+                pthread_mutex_unlock(&g_test_lock);
+                ok(g_sw_unlocked_done && g_sw_mutated_ok,
+                   "concurrent write replaced sw_target.bin mid-sweep");
+                ok(src2 == 1, "concurrently mutated file skipped without overwriting (rc=1)");
+                ok(vol_read_named(g_v, "sw_target.bin", &rb, &rbl) == 0 &&
+                   rbl == big_sz && memcmp(rb, big2, big_sz) == 0,
+                   "concurrently written bytes preserved bit-exact after sweep abort");
+                free(rb); rb = NULL;
+
+                /* Test B3: lazy_reclaim unlink defers without blocking vol_sync and
+                 * returns all freed blocks via vol_retire_drain_deferred_mt */
+                pba_ref_reset(g_v);
+                uint64_t free_before_unlink = vol_count_free(g_v);
+                ok(vol_unlink(g_v, "sw_target.bin") == 0 &&
+                   vol_unlink(g_v, "sw_abort.bin") == 0 &&
+                   vol_unlink(g_v, "fg_during_sweep.bin") == 0 &&
+                   vol_sync(g_v) == 0,
+                   "unlink files and sync under lazy_reclaim=1");
+                uint64_t free_after_sync = vol_count_free(g_v);
+                ok(vol_retire_deferred_count(g_v) > 0 && !vol_pba_is_ready(g_v),
+                   "lazy_reclaim unlink deferred retire records without blocking sync");
+                pthread_mutex_lock(&g_test_lock);
+                g_sw_mode = 0;
+                g_sw_unlocked_done = 1; /* no extra writes during pba_ref drain */
+                int drc = vol_retire_drain_deferred_mt(g_v, &sw_ops);
+                pthread_mutex_unlock(&g_test_lock);
+                ok(drc == 0 && vol_retire_deferred_count(g_v) == 0,
+                   "vol_retire_drain_deferred_mt drained all deferred records");
+                free_after_drain = vol_count_free(g_v);
+                printf("  sweep_mt free_blocks: init=%llu before_unlink=%llu after_sync=%llu after_drain=%llu\n",
+                       (unsigned long long)free_before,
+                       (unsigned long long)free_before_unlink,
+                       (unsigned long long)free_after_sync,
+                       (unsigned long long)free_after_drain);
+                ok(free_after_sync == free_before_unlink &&
+                   free_after_drain > free_before_unlink + 200 &&
+                   free_after_drain >= free_before - 512,
+                   "deferred drain reclaimed unlinked data blocks back to free_blocks");
+                vol_close(g_v);
+                g_v = NULL;
+                snprintf(cmd, sizeof cmd, "%s/bin/invf-fsck %s >/dev/null",
+                         getenv("PWD") ? getenv("PWD") : ".", swimg);
+                ok(system(cmd) == 0,
+                   "invf-fsck clean after lock-split sweep and deferred reclaim");
+            }
+            unsetenv("INVFS_SWEEP_MAX_FILE");
+            unsetenv("INVFS_LAZY_RECLAIM");
+        }
+        free(big1);
+        free(big2);
+    }
 
 out:
     if (g_v) {

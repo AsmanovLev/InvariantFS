@@ -912,6 +912,79 @@ void vol_retire_pbas(invfs_volume *v, uint64_t inode_id,
     dl_retire_push(v, &e);
 }
 
+static int dl_retire_defer_push_locked(invfs_volume *v, const delta_retire_ent *e)
+{
+    if (v->deferred_nretire == v->deferred_cretire) {
+        size_t nc = v->deferred_cretire ? v->deferred_cretire * 2 : 32;
+        delta_retire_ent *na = (delta_retire_ent *)realloc(
+            v->deferred_retire, nc * sizeof *na);
+        if (!na)
+            return -1;
+        v->deferred_retire = na;
+        v->deferred_cretire = nc;
+    }
+    v->deferred_retire[v->deferred_nretire++] = *e;
+    return 0;
+}
+
+static int dl_retire_matches_sweep(invfs_volume *v, const delta_retire_ent *e)
+{
+    uint64_t sw_ino = __atomic_load_n(&v->sweep_active_inode, __ATOMIC_ACQUIRE);
+    uint8_t sw_kb[8];
+    if (!sw_ino || !e || !e->key || e->klen != sizeof sw_kb)
+        return 0;
+    vol_inode_row_key(sw_ino, sw_kb);
+    return memcmp(e->key, sw_kb, sizeof sw_kb) == 0;
+}
+
+/* Take all eligible deferred retire entries (excluding the currently active
+ * lock-free sweep inode, if any) and append them into (*list, *n). */
+static void dl_retire_take_deferred(invfs_volume *v, delta_retire_ent **list,
+                                    size_t *n)
+{
+    delta_retire_ent *def = NULL;
+    size_t ndef = 0, keep_n = 0, i;
+    pthread_mutex_lock(&g_delta_lock);
+    if (v->deferred_nretire > 0) {
+        def = (delta_retire_ent *)malloc(v->deferred_nretire * sizeof *def);
+        if (def) {
+            for (i = 0; i < v->deferred_nretire; i++) {
+                if (dl_retire_matches_sweep(v, &v->deferred_retire[i]))
+                    v->deferred_retire[keep_n++] = v->deferred_retire[i];
+                else
+                    def[ndef++] = v->deferred_retire[i];
+            }
+            v->deferred_nretire = keep_n;
+        }
+    }
+    pthread_mutex_unlock(&g_delta_lock);
+    if (!def || ndef == 0) {
+        free(def);
+        return;
+    }
+    if (*n == 0) {
+        free(*list);
+        *list = def;
+        *n = ndef;
+        return;
+    }
+    delta_retire_ent *merged = (delta_retire_ent *)realloc(
+        *list, (*n + ndef) * sizeof *merged);
+    if (!merged) {
+        pthread_mutex_lock(&g_delta_lock);
+        for (i = 0; i < ndef; i++)
+            if (dl_retire_defer_push_locked(v, &def[i]) != 0)
+                dl_retire_free_ent(&def[i]);
+        pthread_mutex_unlock(&g_delta_lock);
+        free(def);
+        return;
+    }
+    memcpy(merged + *n, def, ndef * sizeof *def);
+    *list = merged;
+    *n += ndef;
+    free(def);
+}
+
 /* Drain at a successful fence (caller holds g_delta_lock): move entries
  * whose mutation is still live into `out` (caller frees them after
  * unlock), drop the rest in place. Supersede: slot must still name the
@@ -991,7 +1064,12 @@ static void dl_retire_collect(invfs_volume *v, delta_retire_ent **out,
                 still_live = (s->seq >= e->seq);
         }
         if (still_live) {
-            live[nlive++] = *e;
+            if (dl_retire_matches_sweep(v, e)) {
+                if (dl_retire_defer_push_locked(v, e) != 0)
+                    live[nlive++] = *e;
+            } else {
+                live[nlive++] = *e;
+            }
         } else {
             dl_retire_free_ent(e);   /* unwound: blocks stay allocated */
         }
@@ -1107,10 +1185,15 @@ static int charge_recipe_refs(invfs_volume *v, const invfs_ast_block_entry *ents
 }
 
 static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
-                                size_t n)
+                                size_t n, int allow_rebuild)
 {
     size_t i, j, k;
     int need_map = 0, all_pba = 1;
+    dl_retire_take_deferred(v, &list, &n);
+    if (n == 0) {
+        free(list);
+        return;
+    }
     for (i = 0; i < n; i++) {
         /* WP-IO-LOCK: a RECIPE-form entry frees through the same counts as a
          * pba-form one (vol_free_recipe_blocks -> pba_ref_count per unique
@@ -1131,6 +1214,20 @@ static void dl_retire_free_list(invfs_volume *v, delta_retire_ent *list,
             all_pba = 0;
     }
     if (need_map && (!all_pba || !vol_pba_is_ready(v))) {
+        if (!allow_rebuild && v->lazy_reclaim && !vol_pba_is_ready(v)) {
+            /* Under lazy_reclaim=1, do not stall vol_flush / 1 Hz FUSE tick
+             * under g_io_lock with a whole-namespace pba_ref rebuild. Retain
+             * the already-fenced retire entries until pba_ref becomes ready
+             * or vol_retire_drain_deferred / vol_retire_drain_all runs. */
+            pthread_mutex_lock(&g_delta_lock);
+            for (i = 0; i < n; i++) {
+                if (dl_retire_defer_push_locked(v, &list[i]) != 0)
+                    dl_retire_free_ent(&list[i]);
+            }
+            pthread_mutex_unlock(&g_delta_lock);
+            free(list);
+            return;
+        }
         if (getenv("INVFS_DEBUG_RETIRE"))
             fprintf(stderr, "[retire] path=REBUILD need_map=%d all_pba=%d ready=%d\n",
                     need_map, all_pba, vol_pba_is_ready(v));
@@ -1408,8 +1505,39 @@ void vol_retire_drain_all(invfs_volume *v)
     pthread_mutex_lock(&g_delta_lock);
     dl_retire_collect(v, &rd, &nrd);
     pthread_mutex_unlock(&g_delta_lock);
-    if (rd)
-        dl_retire_free_list(v, rd, nrd);
+    dl_retire_free_list(v, rd, nrd, 1);
+}
+
+size_t vol_retire_deferred_count(invfs_volume *v)
+{
+    size_t n = 0;
+    if (!v) return 0;
+    pthread_mutex_lock(&g_delta_lock);
+    n = v->deferred_nretire + v->delta_nretire;
+    pthread_mutex_unlock(&g_delta_lock);
+    return n;
+}
+
+void vol_retire_drain_deferred(invfs_volume *v)
+{
+    if (!v) return;
+    (void)vol_delta_drain(v);
+    dl_retire_free_list(v, NULL, 0, 1);
+}
+
+int vol_retire_drain_deferred_mt(invfs_volume *v, const vol_sweep_lock_ops *ops)
+{
+    if (!v) return -1;
+    if (vol_delta_drain(v) != 0)
+        return -1;
+    if (vol_retire_deferred_count(v) == 0)
+        return 0;
+    if (ops && vol_pba_ensure_mt(v, ops) != 0)
+        return -1;
+    if (ops && ops->should_stop && ops->should_stop(ops->ctx))
+        return -1;
+    dl_retire_free_list(v, NULL, 0, 1);
+    return 0;
 }
 
 static int dl_pad_span(invfs_volume *v, uint64_t off, size_t len)
@@ -1765,7 +1893,7 @@ int vol_delta_append(invfs_volume *v, const uint8_t *key, uint16_t klen,
         v->delta_records++;
     pthread_mutex_unlock(&g_delta_lock);
     if (rdrain)
-        dl_retire_free_list(v, rdrain, nrdrain);
+        dl_retire_free_list(v, rdrain, nrdrain, 0);
     return 0;
 }
 
@@ -1791,7 +1919,7 @@ int vol_delta_drain(invfs_volume *v)
         dl_retire_collect(v, &rd, &nrd);
         pthread_mutex_unlock(&g_delta_lock);
         if (rd)
-            dl_retire_free_list(v, rd, nrd);
+            dl_retire_free_list(v, rd, nrd, 0);
         return 0;
     }
     /* WP606: heal retained spans before fencing (same rule as the append
@@ -1825,7 +1953,7 @@ int vol_delta_drain(invfs_volume *v)
     if (rc != 0)
         pba_ref_invalidate(v);
     if (rdrain)
-        dl_retire_free_list(v, rdrain, nrdrain);
+        dl_retire_free_list(v, rdrain, nrdrain, 0);
     return rc;
 }
 
@@ -3046,5 +3174,14 @@ void vol_delta_close(invfs_volume *v)
         v->delta_retire = NULL;
         v->delta_nretire = 0;
         v->delta_cretire = 0;
+    }
+    if (v->deferred_retire) {
+        size_t _i;
+        for (_i = 0; _i < v->deferred_nretire; _i++)
+            dl_retire_free_ent(&v->deferred_retire[_i]);
+        free(v->deferred_retire);
+        v->deferred_retire = NULL;
+        v->deferred_nretire = 0;
+        v->deferred_cretire = 0;
     }
 }

@@ -11,7 +11,7 @@
 
 stdenv.mkDerivation rec {
   pname = "invariantfs";
-  version = "0.7.0-rc14";
+  version = "0.7.0-rc15";
 
   src = ../..;
 

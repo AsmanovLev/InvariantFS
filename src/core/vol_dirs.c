@@ -574,7 +574,8 @@ uint64_t vol_create_node(invfs_volume *v, const char *name,
      * invalidates the pba map when recipe_addr changes, so freeing an
      * address the row still names would decrement counts the map attributes
      * to nothing. */
-    if (had_content && !v->lazy_reclaim &&
+    vol_sweep_notify_inode_mutated(v, id);
+    if (had_content &&
         memcmp(in.recipe_addr, old_addr, INVFS_RECIPE_ADDR_LEN) != 0)
         vol_retire_recipe(v, id, old_addr, 0);
     if (vol_dirent_delta_put(v, pino, leaf, id) != 0)
@@ -894,6 +895,7 @@ static int vol_unlink_impl(invfs_volume *v, const char *name)
             if (!v->lazy_reclaim) vol_pba_ref_release(v);
             return -1;
         }
+        vol_sweep_notify_inode_mutated(v, id);
         TL_MARK(2);
         /* WP-N1: targeted free of unlinked file data blocks.
          *
@@ -927,7 +929,7 @@ static int vol_unlink_impl(invfs_volume *v, const char *name)
          * orphan collector (the op already succeeded; nothing to put
          * back). The row-delete-failure compensation above stays: a
          * staging error still needs the name put back right away. */
-        if (in.type == INVFS_ITYP_REG && !v->lazy_reclaim) {
+        if (in.type == INVFS_ITYP_REG) {
             uint8_t *probe = NULL;
             size_t probelen = 0;
             invfs_ast_hdr pah;
@@ -1107,7 +1109,8 @@ int vol_rename(invfs_volume *v, const char *from, const char *to)
             staged = 1;
             if (vol_inode_delta_delete(v, t_id) != 0)
                 goto rename_abort;
-            if (t_in.type == INVFS_ITYP_REG && !v->lazy_reclaim)
+            vol_sweep_notify_inode_mutated(v, t_id);
+            if (t_in.type == INVFS_ITYP_REG)
                 vol_retire_recipe(v, t_id, t_in.recipe_addr, 1);
             if (hold_taken) {
                 vol_pba_ref_release(v);

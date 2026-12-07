@@ -6,6 +6,9 @@
 #include "vol_storage.h"   /* WP651 slice 1: storage-domain accessors */
 #include "vol_delta.h"   /* WP612 retire API */
 #include "perf_counters.h"   /* WP-IO-LOCK: name-snapshot counters */
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 
 int sweep_enospc(invfs_volume *v, uint64_t need_bytes)
@@ -26,7 +29,8 @@ int sweep_enospc(invfs_volume *v, uint64_t need_bytes)
 static int vol_sweep_one_impl(invfs_volume *v, uint64_t inode_id,
                             const char *name,
                             invfs_sweep_file_progress_fn progress,
-                            void *progress_user);
+                            void *progress_user,
+                            const vol_sweep_lock_ops *lock_ops);
 
 
 /* Give back everything the atomic sweep path allocated for the new record
@@ -147,19 +151,22 @@ typedef struct {
 
 
 
-int vol_sweep_file(invfs_volume *v, uint64_t inode_id)
+int vol_sweep_file_mt(invfs_volume *v, uint64_t inode_id,
+                      const vol_sweep_lock_ops *ops)
 {
-    /* WP-M23:  volumes route directly to the id-keyed  sweep.
-     * vol_sweep_one_impl returns: 1 = swept, 0 = skipped/noop, -1 = err.
-     * Returns: 0 = swept, 1 = skipped/noop, -1 = err. */
     int rc;
     if (!v || !inode_id) return -1;
     if (vol_write_active_id(v, inode_id))
         return 1;   /* skipped -- active write session */
-    rc = vol_sweep_one_impl(v, inode_id, NULL, NULL, NULL);
+    rc = vol_sweep_one_impl(v, inode_id, NULL, NULL, NULL, ops);
     if (rc > 0) return 0;
     if (rc == 0) return 1;
     return -1;
+}
+
+int vol_sweep_file(invfs_volume *v, uint64_t inode_id)
+{
+    return vol_sweep_file_mt(v, inode_id, NULL);
 }
 
 
@@ -1257,7 +1264,8 @@ static void *sweep_thread_worker(void *arg_) {
 static int vol_sweep_one_impl(invfs_volume *v, uint64_t inode_id,
                             const char *name,
                             invfs_sweep_file_progress_fn progress,
-                            void *progress_user)
+                            void *progress_user,
+                            const vol_sweep_lock_ops *lock_ops)
 {
     uint8_t ccls = 0, calgo = 0;
     uint16_t cgen = 0;
@@ -1543,6 +1551,11 @@ hybrid_segment_sweep:;
         invfs_ast_block_entry *new_ents = (invfs_ast_block_entry *)malloc(n_ents * sizeof(*new_ents));
         int any_swept = 0;
         uint64_t new_total = 0;   /* sum of rewritten segment csizes (+framing) */
+        uint8_t orig_addr[INVFS_RECIPE_ADDR_LEN];
+        uint64_t orig_size = in.size;
+        int unlocked = (lock_ops && lock_ops->unlock && lock_ops->lock);
+        int aborted = 0;
+        memcpy(orig_addr, in.recipe_addr, INVFS_RECIPE_ADDR_LEN);
         /* The remap is a TRANSACTION. Every replacement segment is written
          * before there is anywhere to name it -- vol_recipe_store below is
          * the single point at which the file's new recipe becomes reachable,
@@ -1579,7 +1592,7 @@ hybrid_segment_sweep:;
 
         /* Parallel worker pool context: process in bounded chunks (e.g. 128 segments = 8 MiB)
          * to strictly bound memory regardless of file size (handles 32GB files on 8GB RAM). */
-        int num_threads = 6;
+        int num_threads = unlocked ? 2 : 6;
         const char *env_threads = getenv("INVFS_SWEEP_THREADS");
         if (env_threads && *env_threads) {
             int t = atoi(env_threads);
@@ -1592,7 +1605,19 @@ hybrid_segment_sweep:;
             return -1;
         }
 
+        if (unlocked) {
+            __atomic_store_n(&v->sweep_abort_cur, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&v->sweep_active_inode, inode_id, __ATOMIC_RELEASE);
+            lock_ops->unlock(lock_ops->ctx);
+        }
+
         for (size_t batch_start = 0; batch_start < n_ents; batch_start += SWEEP_BATCH_SIZE) {
+            if (unlocked &&
+                ((lock_ops->should_stop && lock_ops->should_stop(lock_ops->ctx)) ||
+                 __atomic_load_n(&v->sweep_abort_cur, __ATOMIC_ACQUIRE))) {
+                aborted = 1;
+                break;
+            }
             size_t batch_end = batch_start + SWEEP_BATCH_SIZE;
             if (batch_end > n_ents) batch_end = n_ents;
             size_t batch_len = batch_end - batch_start;
@@ -1682,6 +1707,9 @@ hybrid_segment_sweep:;
             if (progress)
                 progress(progress_user, name, (uint64_t)batch_end,
                          (uint64_t)n_ents);
+            if (lock_ops && lock_ops->progress)
+                lock_ops->progress((uint64_t)batch_end, (uint64_t)n_ents,
+                                   lock_ops->ctx);
             if (!invfs_sweep_ui_active() &&
                 (batch_start % 2560 == 0 || batch_end == n_ents)) {
                 fprintf(stderr, "    [sweep] processed %zu / %zu segments (%.1f%%)...\n",
@@ -1754,96 +1782,81 @@ hybrid_segment_sweep:;
                 pmap[inh].algo = e->algo;
                 pmap[inh].zone = e->zone;
             }
+            if (unlocked && batch_end < n_ents) {
+                if ((lock_ops->should_stop && lock_ops->should_stop(lock_ops->ctx)) ||
+                    __atomic_load_n(&v->sweep_abort_cur, __ATOMIC_ACQUIRE)) {
+                    aborted = 1;
+                    break;
+                }
+#ifndef _WIN32
+                usleep(1000);
+#endif
+            }
         }
 
         free(tasks);
         free(pmap);
         vol_ast_recipe_parsed_free(&ah, ents); free(blob);
 
-        if (any_swept) {
+        {
             uint8_t *new_blob = NULL;
             size_t new_blen = 0;
-            uint8_t new_addr[INVFS_RECIPE_ADDR_LEN];
-            int published = 0;
-            /* WP sweep-rollback-test-conflict: this MUST stay ONE `&&`
-             * condition, never a nested `if` whose `else` binds to the wrong
-             * test. A merge bound the rollback branch to the SERIALIZE call
-             * (which essentially never fails) instead of the STORE call, so a
-             * failed publish fell out of the outer `if` having done nothing:
-             * any_swept stayed 1, the function returned "swept", and every
-             * block remap[] had recorded stayed allocated and named by
-             * nothing -- d7ad082's defect, reintroduced, measured at 163
-             * blocks on tools/test-sweep-publish-rollback.sh. `&&`
-             * short-circuits, so a serialize failure AND a store failure both
-             * land in the rollback below, which is what its comment has
-             * always claimed. */
-            if (vol_ast_recipe_serialize(in.size, new_ents, (uint32_t)n_ents, &new_blob, &new_blen) == 0 &&
-                vol_recipe_store(v, new_blob, new_blen, new_addr) == 0) {
-                memcpy(in.recipe_addr, new_addr, sizeof(new_addr));
-                /* WP-leg2-root-cause: the row publish is the durability
-                 * point, not a formality. A delta_put failure here (EIO
-                 * under dm-error mid-pass) with published=1 anyway runs
-                 * the supersede below and frees blocks the live row still
-                 * names; the next allocator hands them out and the victim
-                 * reads the donor's bytes with valid framing -- silent
-                 * cross-file corruption no fsck pass names. Fail into the
-                 * rollback like a store failure. */
-                if (vol_inode_delta_put(v, inode_id, &in) == 0)
-                    published = 1;
-                else
-                    fprintf(stderr,
-                            "sweep: %s: row publish failed (device error "
-                            "mid-pass); rolling back\n",
-                            name ? name : "?");
-                /* WP612: no hand-kept refcount moves across the publish any
-                 * more (the WP pba-ref-incremental shape retired with
-                 * them). The -1 per retired pba / +1 per new one used to run
-                 * here, under a staged row: a fence-failure doom restores
-                 * the old recipe while the map already discharged it, so a
-                 * later free could take a live block (the WP607 s35/s23
-                 * class). The drain replays the moves against a rebuilt map
-                 * instead. The publish flagged the map stale; invalidate
-                 * explicitly so the next free gate rebuilds from the live
-                 * set even if that flagging ever moves. On a failed put the
-                 * rollback below un-counts and frees the new blocks, and
-                 * the same invalidate covers it. */
-                pba_ref_invalidate(v);
-                /* WP78: the same gain verdict the v2 generic floor uses
-                 * (the per-segment sum vs the file size), so a wholly
-                 * incompressible multi-segment file is stamped
-                 * UNCOMPRESSIBLE rather than GENERIC. Stamps describe a
-                 * publish that happened: on a rolled-back rewrite the file
-                 * is unchanged and stays unstamped for the next pass. */
-                if (published) {
-                    if ((double)new_total >=
-                        (double)in.size * (1.0 - vol_min_gain_pct() / 100.0))
-                        stamp_generic(v, inode_id,
-                                         INVFS_CLASS_UNCOMPRESSIBLE, 0);
-                    else
-                        stamp_generic(v, inode_id,
-                                         INVFS_CLASS_GENERIC, INVFS_ALGO_ZSTD);
+            int serialized_ok = 0;
+            if (!aborted && any_swept) {
+                serialized_ok = (vol_ast_recipe_serialize(
+                    orig_size, new_ents, (uint32_t)n_ents,
+                    &new_blob, &new_blen) == 0);
+            }
+            if (unlocked) {
+                lock_ops->lock(lock_ops->ctx);
+                __atomic_store_n(&v->sweep_active_inode, 0, __ATOMIC_RELEASE);
+                if (!aborted &&
+                    ((lock_ops->should_stop && lock_ops->should_stop(lock_ops->ctx)) ||
+                     __atomic_load_n(&v->sweep_abort_cur, __ATOMIC_ACQUIRE)))
+                    aborted = 1;
+                if (!aborted && any_swept) {
+                    invfs_inode cur_in;
+                    if (vol_write_active_id(v, inode_id) ||
+                        (name && name[0] && vol_write_active_name(v, name)) ||
+                        vol_inode_get(v, inode_id, &cur_in) != 1 ||
+                        cur_in.size != orig_size ||
+                        memcmp(cur_in.recipe_addr, orig_addr,
+                               INVFS_RECIPE_ADDR_LEN) != 0)
+                        aborted = 1;
                 }
             }
-            free(new_blob);
+            if (aborted) {
+                for (size_t r = 0; r < remap_n; r++)
+                    vol_free_blocks(v, remap[r].new_pba, remap[r].new_plen);
+                free(new_blob);
+                any_swept = 0;
+            } else if (any_swept) {
+                uint8_t new_addr[INVFS_RECIPE_ADDR_LEN];
+                int published = 0;
+                if (serialized_ok &&
+                    vol_recipe_store(v, new_blob, new_blen, new_addr) == 0) {
+                    memcpy(in.recipe_addr, new_addr, sizeof(new_addr));
+                    if (vol_inode_delta_put(v, inode_id, &in) == 0)
+                        published = 1;
+                    else
+                        fprintf(stderr,
+                                "sweep: %s: row publish failed (device error "
+                                "mid-pass); rolling back\n",
+                                name ? name : "?");
+                    pba_ref_invalidate(v);
+                    if (published) {
+                        if ((double)new_total >=
+                            (double)in.size * (1.0 - vol_min_gain_pct() / 100.0))
+                            stamp_generic(v, inode_id,
+                                             INVFS_CLASS_UNCOMPRESSIBLE, 0);
+                        else
+                            stamp_generic(v, inode_id,
+                                             INVFS_CLASS_GENERIC, INVFS_ALGO_ZSTD);
+                    }
+                }
+                free(new_blob);
 
-            if (published) {
-                /* WP612: the segments the new recipe replaced are RETIRED,
-                 * not freed. Structure-before-reference still holds -- the
-                 * new recipe is stored and the row names it -- but the row
-                 * is STAGED, not durable, so freeing here hands live-again
-                 * rows reused blocks when a fence-failure doom unwinds the
-                 * publish (the WP-leg2-root-cause shape one level up: that
-                 * comment covers a failed put; this covers a put whose
-                 * fence never lands). The entry carries the old set with
-                 * the new set as keep; the drain replays the share-aware
-                 * loop against the live map (sparing dedupe shares), and
-                 * only while this row is still the live one.
-                 * WP sweep-rollback-test-conflict: this loop was dropped by
-                 * the same merge, so a SUCCESSFUL publish stranded the
-                 * superseded segments too -- the second half of the unclaimed
-                 * growth that suite measures. Retiring keeps that accounting:
-                 * the blocks are still discharged, only at the fence. */
-                {
+                if (published) {
                     uint64_t *oldp = NULL, *keepp = NULL;
                     oldp = remap_n ?
                         (uint64_t *)malloc(remap_n * sizeof *oldp) : NULL;
@@ -1866,29 +1879,24 @@ hybrid_segment_sweep:;
                     }
                     free(oldp);
                     free(keepp);
+                } else {
+                    uint64_t gave = 0;
+                    for (size_t r = 0; r < remap_n; r++) {
+                        pba_ref_modify(v, remap[r].new_pba, -1);
+                        vol_free_blocks(v, remap[r].new_pba, remap[r].new_plen);
+                        gave += remap[r].new_plen;
+                    }
+                    fprintf(stderr,
+                            "sweep: %s: the new recipe could not be published "
+                            "(no room for the recipe blob or its metadata); "
+                            "rolled back %llu rewritten block(s) across %llu "
+                            "segment(s) and left the file RAW\n",
+                            name ? name : "?", (unsigned long long)gave,
+                            (unsigned long long)remap_n);
+                    any_swept = 0;
                 }
             } else {
-                /* The pass wrote %llu blocks and could not name a single one
-                 * of them. Give them all back: nothing reachable points at
-                 * them, the old recipe is intact, and leaving them allocated
-                 * is a permanent leak -- measured at 152.2 MiB on a 0.5 GiB
-                 * volume, unrecoverable by any later sweep or by
-                 * invf-fsck -f, which is what wedged that volume into a
-                 * user-visible ENOSPC on a write that needed 46 blocks. */
-                uint64_t gave = 0;
-                for (size_t r = 0; r < remap_n; r++) {
-                    pba_ref_modify(v, remap[r].new_pba, -1);
-                    vol_free_blocks(v, remap[r].new_pba, remap[r].new_plen);
-                    gave += remap[r].new_plen;
-                }
-                fprintf(stderr,
-                        "sweep: %s: the new recipe could not be published "
-                        "(no room for the recipe blob or its metadata); "
-                        "rolled back %llu rewritten block(s) across %llu "
-                        "segment(s) and left the file RAW\n",
-                        name ? name : "?", (unsigned long long)gave,
-                        (unsigned long long)remap_n);
-                any_swept = 0;   /* NOT swept: the caller must count it skipped */
+                free(new_blob);
             }
         }
         free(remap);
@@ -2028,8 +2036,11 @@ hybrid_segment_sweep:;
 /* process a single inode: container explode / transcode / shadow move.
    Returns 1 if the inode was replaced/transcoded, 0 if not applicable,
    -1 on hard error (caller keeps it pending or aborts). */
-int vol_sweep_one_ex(invfs_volume *v, uint64_t inode_id, const char *name,
-                      invfs_sweep_file_progress_fn progress, void *progress_user)
+static int vol_sweep_one_resolve(invfs_volume *v, uint64_t inode_id,
+                                 const char *name,
+                                 invfs_sweep_file_progress_fn progress,
+                                 void *progress_user,
+                                 const vol_sweep_lock_ops *ops)
 {
     uint64_t live = inode_id;
     /* A record can be REPLACED between the walk that collected the id
@@ -2050,7 +2061,19 @@ int vol_sweep_one_ex(invfs_volume *v, uint64_t inode_id, const char *name,
             live = n;
         }
     }
-    return vol_sweep_one_impl(v, live, name, progress, progress_user);
+    return vol_sweep_one_impl(v, live, name, progress, progress_user, ops);
+}
+
+int vol_sweep_one_ex(invfs_volume *v, uint64_t inode_id, const char *name,
+                      invfs_sweep_file_progress_fn progress, void *progress_user)
+{
+    return vol_sweep_one_resolve(v, inode_id, name, progress, progress_user, NULL);
+}
+
+int vol_sweep_one_mt(invfs_volume *v, uint64_t inode_id, const char *name,
+                     const vol_sweep_lock_ops *ops)
+{
+    return vol_sweep_one_resolve(v, inode_id, name, NULL, NULL, ops);
 }
 
 int vol_sweep_one(invfs_volume *v, uint64_t inode_id, const char *name)
@@ -2174,8 +2197,9 @@ void vol_sweep_pending_finish(invfs_volume *v)
    belongs to the CALLER around the chunk loop, not here: a decay pass
    per drain RUN, a tail when the list empties. vol_sweep_pending below
    is exactly that caller, undrained, for tests and offline paths. */
-int vol_sweep_pending_cap_ex(invfs_volume *v, size_t cap,
-                             const vol_name_index *names)
+int vol_sweep_pending_cap_mt(invfs_volume *v, size_t cap,
+                             const vol_name_index *names,
+                             const vol_sweep_lock_ops *ops)
 {
     size_t n = v->n_pending;
     size_t seen = 0;
@@ -2196,12 +2220,19 @@ int vol_sweep_pending_cap_ex(invfs_volume *v, size_t cap,
          * have fed that -1 straight into vol_sweep_one with an EMPTY name --
          * a rewrite keyed on a name the volume could not supply. */
         if (found == 1) {
-            int rc = vol_sweep_one(v, id, nm);
+            int rc = ops ? vol_sweep_one_mt(v, id, nm, ops)
+                         : vol_sweep_one(v, id, nm);
             if (rc > 0) done++;
         }
         n = v->n_pending;   /* re-read (list may shrink) */
     }
     return done;
+}
+
+int vol_sweep_pending_cap_ex(invfs_volume *v, size_t cap,
+                             const vol_name_index *names)
+{
+    return vol_sweep_pending_cap_mt(v, cap, names, NULL);
 }
 
 /* The no-snapshot form: every entry pays its own reverse walk, exactly as

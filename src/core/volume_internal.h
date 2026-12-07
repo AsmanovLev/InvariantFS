@@ -450,6 +450,7 @@ typedef struct invfs_volume {
      * predates an inode. Without it the count reads 0 for a pba a live
      * recipe still names -- the wrong-free direction, not the leak one. */
     int pba_ref_stale;
+    uint64_t pba_ref_epoch;        /* incremented on every pba_ref_invalidate */
     /* PBA warmup worker state */
     pthread_t        pba_warmup_th;
     pthread_mutex_t  pba_warmup_mu;
@@ -784,6 +785,9 @@ typedef struct invfs_volume {
     size_t   delta_nretire;            /* entries pending */
     size_t   delta_cretire;            /* retire capacity */
     uint64_t delta_retire_dropped;     /* over-cap leaks (sweep reclaims) */
+    delta_retire_ent *deferred_retire; /* fenced entries deferred under lazy_reclaim */
+    size_t   deferred_nretire;
+    size_t   deferred_cretire;
     /* ---- WP-M14: fold trigger accounting (D2) --------------------------
      * The design gives no numeric thresholds; vol_fold.c measures replay
      * latency and fixes them (recorded there and in the WP-M14 doc). These
@@ -841,6 +845,9 @@ typedef struct invfs_volume {
     /* Lazy reclaim: 1 = do not free recipe blocks on unlink; sweep reclaims orphans.
      * Allows skipping pba_ref_ensure at mount time for instant boot. */
     int      lazy_reclaim;
+    int      skip_close_rebuild;       /* FUSE fast shutdown: skip cold pba_ref rebuild */
+    uint64_t sweep_active_inode;       /* atomic: inode protected during lock-free sweep */
+    int      sweep_abort_cur;          /* atomic: set when active inode mutates mid-sweep */
     /* WP30 Phase 6+: rwlock protecting meta_mapper and MET0 state.
      * Readers hold shared lock (pthread_rwlock_rdlock); writers hold
      * exclusive lock (pthread_rwlock_wrlock). Protects: meta_mapper_get,
@@ -1596,6 +1603,15 @@ int  vol_pba_is_ready(invfs_volume *v);
  * again, so a flag would unlock early. */
 void vol_pba_ref_hold(invfs_volume *v);
 void vol_pba_ref_release(invfs_volume *v);
+
+/* Signal lock-split background sweep to abort when the active inode is
+ * concurrently modified, truncated, or unlinked under g_io_lock. */
+static inline void vol_sweep_notify_inode_mutated(invfs_volume *v, uint64_t id)
+{
+    if (v && id &&
+        __atomic_load_n(&v->sweep_active_inode, __ATOMIC_ACQUIRE) == id)
+        __atomic_store_n(&v->sweep_abort_cur, 1, __ATOMIC_RELEASE);
+}
 
 /* WP22d consistent-cut scan set: per-name version stack built by the
  * open/fsck inode-area scan. WP27: a version is "broken" when some AST

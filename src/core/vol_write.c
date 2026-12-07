@@ -1686,6 +1686,7 @@ static int vol_write_commit_impl(invfs_wsession *s)
         in.mtime = now;
         if (vol_inode_delta_put(v, id, &in) != 0)
             return -1;
+        vol_sweep_notify_inode_mutated(v, id);
     } else {
         /* new name: row (with content) first, then the dirent */
         id = vol_create_content_node(v, s->name, s->logical_size, addr);
@@ -1707,8 +1708,7 @@ static int vol_write_commit_impl(invfs_wsession *s)
      * for WP-M15. */
     /* Retire dropped PBAs and update pba_ref incrementally. */
     if (s->drop_old_recipe) {
-        if (!v->lazy_reclaim &&
-            memcmp(s->old_recipe_addr, addr, INVFS_RECIPE_ADDR_LEN) != 0)
+        if (memcmp(s->old_recipe_addr, addr, INVFS_RECIPE_ADDR_LEN) != 0)
             vol_retire_recipe(v, id, s->old_recipe_addr, 0);
         pba_ref_invalidate(v);
     } else if (s->chld_aliased) {
@@ -1761,7 +1761,7 @@ static int vol_write_commit_impl(invfs_wsession *s)
             }
             free(new_u);
         }
-        if (n_ret > 0 && (!v->lazy_reclaim || pba_was_ready))
+        if (n_ret > 0)
             vol_retire_pbas(v, id, ret_pbas, n_ret, NULL, 0);
         free(ret_pbas);
     } else if (s->n_chld > 0) {
@@ -1787,11 +1787,11 @@ static int vol_write_commit_impl(invfs_wsession *s)
             }
             free(cu);
         }
-        if (s->old_pbas && (!v->lazy_reclaim || pba_was_ready))
+        if (s->old_pbas)
             vol_retire_pbas(v, id, s->old_pbas, s->old_n_ents, keep, n_keep);
         free(keep);
     } else {
-        if (s->old_pbas && (!v->lazy_reclaim || pba_was_ready)) {
+        if (s->old_pbas) {
             uint64_t *keep = NULL;
             if (s->n_ents > 0) {
                 keep = (uint64_t *)malloc(s->n_ents * sizeof *keep);

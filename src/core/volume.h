@@ -228,6 +228,29 @@ void vol_free_blocks(invfs_volume *v, uint64_t pba, uint64_t nblocks);
 void vol_punch_holes(invfs_volume *v);
 int  vol_sweep_file(invfs_volume *v, uint64_t inode_id);
 
+/* Lock-handoff hooks for background online FUSE sweep: when non-NULL,
+ * vol_sweep_file_mt() / vol_sweep_one_mt() release the caller's coarse lock
+ * (e.g. g_io_lock) across multi-segment read/compress/write batches and
+ * re-acquire it only for the short optimistic publish. Concurrent writes,
+ * truncates, or unlinks on the active inode cooperatively abort and discard
+ * the draft without affecting foreground traffic. */
+typedef struct vol_sweep_lock_ops {
+    void (*unlock)(void *ctx);
+    void (*lock)(void *ctx);
+    int  (*should_stop)(void *ctx);
+    void (*progress)(uint64_t seg_done, uint64_t seg_total, void *ctx);
+    void *ctx;
+} vol_sweep_lock_ops;
+int  vol_sweep_file_mt(invfs_volume *v, uint64_t inode_id,
+                       const vol_sweep_lock_ops *ops);
+int  vol_sweep_one_mt(invfs_volume *v, uint64_t inode_id, const char *name,
+                      const vol_sweep_lock_ops *ops);
+size_t vol_retire_deferred_count(invfs_volume *v);
+void vol_retire_drain_deferred(invfs_volume *v);
+int  vol_retire_drain_deferred_mt(invfs_volume *v, const vol_sweep_lock_ops *ops);
+int  vol_pba_ensure_mt(invfs_volume *v, const vol_sweep_lock_ops *ops);
+void vol_set_skip_close_rebuild(invfs_volume *v, int skip);
+
 /* On-demand sweep (embedded in the FS daemon, same process): mark an
    inode as pending transcode, then drain the pending list in the
    background. The volume stays open with one L2P/journal in memory —
@@ -254,6 +277,9 @@ int  vol_sweep_pending_cap(invfs_volume *v, size_t cap);
  * vol_sweep_name_of_hint, so a rename during the drain still resolves. */
 int  vol_sweep_pending_cap_ex(invfs_volume *v, size_t cap,
                               const vol_name_index *names);
+int  vol_sweep_pending_cap_mt(invfs_volume *v, size_t cap,
+                              const vol_name_index *names,
+                              const vol_sweep_lock_ops *ops);
 void vol_sweep_pending_finish(invfs_volume *v);
 typedef void (*invfs_sweep_file_progress_fn)(void *user, const char *name,
                                             uint64_t done, uint64_t total);

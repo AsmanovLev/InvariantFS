@@ -2211,7 +2211,8 @@ void vol_close(invfs_volume *v)
                  * retire entries (their rows just fenced) and persist the
                  * freed bitmap before CLEAN, so offline tools converge to
                  * identical counts and df is exact at close. */
-                vol_retire_drain_all(v);
+                if (!v->lazy_reclaim || !v->skip_close_rebuild || vol_pba_is_ready(v))
+                    vol_retire_drain_all(v);
                 if (vol_bitmap_flush(v) != 0)
                     fprintf(stderr, "vol_close: bitmap flush after retire "
                                     "drain failed; freed blocks stay marked "
@@ -3042,13 +3043,26 @@ int seg_extent(invfs_volume *v, uint64_t pba, uint32_t *csize_out,
 int seg_extent_checked(invfs_volume *v, uint64_t pba, uint64_t *plen_out)
 {
     uint64_t plen = 0, b;
+    int ok = 1;
     if (seg_extent(v, pba, NULL, &plen) != 0)
         return -1;
-    for (b = pba; b < pba + plen; b++)
-        if (!bit_get(v->bitmap, b))
-            return -1;
+    pthread_mutex_lock(&v->bitmap_mu);
+    for (b = pba; b < pba + plen; b++) {
+        if (!bit_get(v->bitmap, b)) {
+            ok = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&v->bitmap_mu);
+    if (!ok)
+        return -1;
     *plen_out = plen;
     return 0;
+}
+
+void vol_set_skip_close_rebuild(invfs_volume *v, int skip)
+{
+    if (v) v->skip_close_rebuild = skip ? 1 : 0;
 }
 
 
@@ -3149,7 +3163,10 @@ static void pba_ref_free(invfs_volume *v)
 void pba_ref_invalidate(invfs_volume *v)
 {
     pba_ref_lock();
-    if (v) v->pba_ref_stale = 1;
+    if (v) {
+        v->pba_ref_stale = 1;
+        v->pba_ref_epoch++;
+    }
     CD("PBAREF invalidate (next free gate rebuilds)");
     pthread_mutex_unlock(&g_pba_ref_mu);
 }
@@ -3313,9 +3330,48 @@ typedef struct { invfs_volume *v; } pba_ref_ensure_ctx;
 
 
 
-static int pba_ref_charge_recipe(invfs_volume *v, uint64_t inode_id,
-                                 const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
-                                 unsigned depth)
+typedef struct {
+    pba_ref_ent *tab;
+    size_t mask, n;
+} pba_ref_tbl;
+
+static int pba_ref_tbl_add(invfs_volume *v, pba_ref_tbl *t, uint64_t pba)
+{
+    size_t k;
+    if (!pba || pba >= v->sb.total_blocks)
+        return 0;
+    if (t->n * 10 >= (t->mask + 1) * 7) {
+        size_t ncap = (t->mask + 1) * 2, i;
+        pba_ref_ent *nt = (pba_ref_ent *)calloc(ncap, sizeof *nt);
+        if (!nt) { free(t->tab); t->tab = NULL; t->mask = t->n = 0; return -1; }
+        for (i = 0; i <= t->mask; i++) {
+            if (t->tab[i].pba) {
+                size_t nk = (size_t)pba_ref_hash(t->tab[i].pba) & (ncap - 1);
+                while (nt[nk].pba) nk = (nk + 1) & (ncap - 1);
+                nt[nk] = t->tab[i];
+            }
+        }
+        free(t->tab);
+        t->tab = nt;
+        t->mask = ncap - 1;
+    }
+    k = (size_t)pba_ref_hash(pba) & t->mask;
+    while (t->tab[k].pba && t->tab[k].pba != pba)
+        k = (k + 1) & t->mask;
+    if (t->tab[k].pba) {
+        t->tab[k].n++;
+    } else {
+        t->tab[k].pba = pba;
+        t->tab[k].n = 1;
+        t->n++;
+    }
+    return 0;
+}
+
+static int pba_ref_charge_recipe_tbl(invfs_volume *v, pba_ref_tbl *tbl,
+                                     uint64_t inode_id,
+                                     const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                     unsigned depth)
 {
     uint8_t *blob = NULL;
     size_t blen = 0;
@@ -3365,7 +3421,7 @@ static int pba_ref_charge_recipe(invfs_volume *v, uint64_t inode_id,
 
         if (ents[i].algo == INVFS_ALGO_CHILD) {
             if (!chld || ents[i].block_id >= n_chld ||
-                pba_ref_charge_recipe(v, inode_id,
+                pba_ref_charge_recipe_tbl(v, tbl, inode_id,
                     chld + (size_t)ents[i].block_id * sizeof(invfs_ast_child_ref),
                     depth + 1) != 0) {
                 free(seen);
@@ -3395,13 +3451,30 @@ static int pba_ref_charge_recipe(invfs_volume *v, uint64_t inode_id,
                 }
             }
         }
-        if (!dup)
-            pba_ref_modify(v, pba, +1);
+        if (!dup) {
+            if (tbl) {
+                if (pba_ref_tbl_add(v, tbl, pba) != 0) {
+                    free(seen);
+                    vol_ast_recipe_parsed_free(&ah, ents);
+                    free(blob);
+                    return -1;
+                }
+            } else {
+                pba_ref_modify(v, pba, +1);
+            }
+        }
     }
     free(seen);
     vol_ast_recipe_parsed_free(&ah, ents);
     free(blob);
     return 0;
+}
+
+static int pba_ref_charge_recipe(invfs_volume *v, uint64_t inode_id,
+                                 const uint8_t addr[INVFS_RECIPE_ADDR_LEN],
+                                 unsigned depth)
+{
+    return pba_ref_charge_recipe_tbl(v, NULL, inode_id, addr, depth);
 }
 
 static int pba_ref_walk_cb(void *ctx_, const char *path, uint64_t inode_id,
@@ -3566,6 +3639,132 @@ int pba_ref_ensure(invfs_volume *v)
        v ? (unsigned long long)v->pba_ref_n : 0ULL);
 #endif
     return rc;
+}
+
+typedef struct {
+    uint64_t ino;
+    uint8_t  addr[INVFS_RECIPE_ADDR_LEN];
+} pba_mt_item;
+
+typedef struct {
+    invfs_volume *v;
+    pba_mt_item  *items;
+    size_t        n, cap;
+    int           oom;
+} pba_mt_collect_ctx;
+
+static int pba_mt_collect_cb(void *ctx_, const char *path, uint64_t inode_id,
+                             uint32_t type, uint64_t size, int64_t mtime)
+{
+    pba_mt_collect_ctx *c = (pba_mt_collect_ctx *)ctx_;
+    invfs_inode in;
+    static const uint8_t zero_addr[INVFS_RECIPE_ADDR_LEN] = {0};
+    (void)size; (void)mtime;
+    if (type == INVFS_ITYP_DIR || !inode_id) return 0;
+    if (path && (unsigned char)path[0] == 0x01) return 0;
+    if (invfs_inode_content_is_raw_blob(type)) return 0;
+    if (vol_inode_get(c->v, inode_id, &in) != 1) return -1;
+    if (in.size == 0 || memcmp(in.recipe_addr, zero_addr, sizeof zero_addr) == 0)
+        return 0;
+    if (c->n == c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 1024;
+        pba_mt_item *ni = (pba_mt_item *)realloc(c->items, nc * sizeof *ni);
+        if (!ni) { c->oom = 1; return -1; }
+        c->items = ni;
+        c->cap = nc;
+    }
+    c->items[c->n].ino = inode_id;
+    memcpy(c->items[c->n].addr, in.recipe_addr, INVFS_RECIPE_ADDR_LEN);
+    c->n++;
+    return 0;
+}
+
+int vol_pba_ensure_mt(invfs_volume *v, const vol_sweep_lock_ops *ops)
+{
+    if (!v) return -1;
+    if (!ops || !ops->unlock || !ops->lock)
+        return pba_ref_ensure(v);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint64_t epoch0;
+        pba_mt_collect_ctx cc;
+        pba_ref_tbl local;
+        int stopped = 0, err = 0;
+
+        pba_ref_lock();
+        if (v->pba_ref_on && !v->pba_ref_stale) {
+            pthread_mutex_unlock(&g_pba_ref_mu);
+            return 0;
+        }
+        epoch0 = v->pba_ref_epoch;
+        pthread_mutex_unlock(&g_pba_ref_mu);
+
+        if (invfs_vol_fault("pba_ref_rebuild")) {
+            pba_ref_reset(v);
+            pba_ref_invalidate(v);
+            return -1;
+        }
+
+        memset(&cc, 0, sizeof cc);
+        cc.v = v;
+        if (vol_walk_strict(v, pba_mt_collect_cb, &cc) != 0 || cc.oom) {
+            free(cc.items);
+            pba_ref_reset(v);
+            pba_ref_invalidate(v);
+            return -1;
+        }
+
+        memset(&local, 0, sizeof local);
+        local.mask = 1023;
+        local.tab = (pba_ref_ent *)calloc(local.mask + 1, sizeof *local.tab);
+        if (!local.tab) {
+            free(cc.items);
+            return -1;
+        }
+
+        ops->unlock(ops->ctx);
+        for (size_t i = 0; i < cc.n; i++) {
+            if (ops->should_stop && ops->should_stop(ops->ctx)) {
+                stopped = 1;
+                break;
+            }
+            if (pba_ref_charge_recipe_tbl(v, &local, cc.items[i].ino,
+                                          cc.items[i].addr, 0) != 0) {
+                err = 1;
+                break;
+            }
+            if (ops->progress && ((i + 1) % 256 == 0 || i + 1 == cc.n))
+                ops->progress((uint64_t)(i + 1), (uint64_t)cc.n, ops->ctx);
+        }
+        ops->lock(ops->ctx);
+        free(cc.items);
+
+        if (stopped) {
+            free(local.tab);
+            return -1;
+        }
+        if (err) {
+            free(local.tab);
+            pba_ref_reset(v);
+            pba_ref_invalidate(v);
+            return -1;
+        }
+
+        pba_ref_lock();
+        if (v->pba_ref_epoch == epoch0) {
+            free(v->pba_ref);
+            v->pba_ref = local.tab;
+            v->pba_ref_mask = local.mask;
+            v->pba_ref_n = local.n;
+            v->pba_ref_on = 1;
+            v->pba_ref_stale = 0;
+            pthread_mutex_unlock(&g_pba_ref_mu);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_pba_ref_mu);
+        free(local.tab);
+    }
+    return pba_ref_ensure(v);
 }
 
 /* ------------------------------------------------------------------ */

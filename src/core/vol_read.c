@@ -92,7 +92,7 @@ int seg_read_checked(invfs_volume *v, uint64_t pba, uint64_t plen,
         if (wp25_tier_lookup(v, pba, &dpba, &dlen) == 0) {
             if (seg_read_once(v, dpba, dlen, min_csize, csize_out,
                               blob_out, &bad) == 0) {
-                v->tier_read_hits++;
+                __atomic_fetch_add(&v->tier_read_hits, 1, __ATOMIC_RELAXED);
                 return 0;
             }
             if (getenv("INVFS_DEBUG"))
