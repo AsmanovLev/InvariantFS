@@ -574,7 +574,7 @@ uint64_t vol_create_node(invfs_volume *v, const char *name,
      * invalidates the pba map when recipe_addr changes, so freeing an
      * address the row still names would decrement counts the map attributes
      * to nothing. */
-    if (had_content &&
+    if (had_content && !v->lazy_reclaim &&
         memcmp(in.recipe_addr, old_addr, INVFS_RECIPE_ADDR_LEN) != 0)
         vol_retire_recipe(v, id, old_addr, 0);
     if (vol_dirent_delta_put(v, pino, leaf, id) != 0)

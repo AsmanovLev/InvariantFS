@@ -46,6 +46,7 @@ static pthread_t g_fold_tid;
 static int g_fold_thread_started = 0;
 static pthread_mutex_t g_fold_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_fold_cv = PTHREAD_COND_INITIALIZER;
+static clockid_t g_fold_clock = CLOCK_REALTIME;
 
 static void fuse_fold_unlock_cb(void *ctx)
 {
@@ -3138,7 +3139,7 @@ static void *fuse_fold_thread(void *arg)
             pthread_mutex_unlock(&g_fold_mu);
             break;
         }
-        clock_gettime(CLOCK_REALTIME, &now);
+        clock_gettime(g_fold_clock, &now);
         wait_until = now;
         wait_until.tv_sec += 5;
         pthread_cond_timedwait(&g_fold_cv, &g_fold_mu, &wait_until);
@@ -5563,6 +5564,16 @@ int main(int argc, char *argv[])
                 fuse_destroy(f);
                 if (g_vol) { g_shutdown = 1; vol_close(g_vol); g_vol = NULL; }
                 return 1;
+            }
+            {
+                pthread_condattr_t cattr;
+                if (pthread_condattr_init(&cattr) == 0) {
+                    if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                        pthread_cond_init(&g_fold_cv, &cattr) == 0) {
+                        g_fold_clock = CLOCK_MONOTONIC;
+                    }
+                    pthread_condattr_destroy(&cattr);
+                }
             }
             if (pthread_create(&g_fold_tid, NULL, fuse_fold_thread, NULL) == 0) {
                 g_fold_thread_started = 1;

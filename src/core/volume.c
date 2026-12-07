@@ -2168,7 +2168,7 @@ void vol_close(invfs_volume *v)
          * back only if someone ran invf-sweep or invf-fsck by hand. Closing
          * is the cheapest moment to fix that -- nobody is waiting, and the
          * barrier below covers the pages the fold wrote. */
-        if (vol_delta_count(v) > 0 && vol_fold_request(v) != 0)
+        if (vol_delta_count(v) > 0 && vol_fold_request(v) < 0)
             fprintf(stderr, "vol_close: delta fold failed; the delta stays "
                     "uncompacted for the next mount to replay\n");
 

@@ -52,11 +52,15 @@ static uint8_t g_small_blob[512];
 static uint8_t g_big_blob[9000];
 static uint8_t g_small_addr[INVFS_RECIPE_ADDR_LEN];
 static uint8_t g_big_addr[INVFS_RECIPE_ADDR_LEN];
+static uint8_t g_conc_file_buf[140000];
 static int g_conc_ok = 0;
 
 static void *concurrent_writer(void *arg)
 {
     uint64_t alloc_pba;
+    invfs_inode in_upd, in_new;
+    const uint8_t xval[4] = { 'O', 'K', '1', '4' };
+    int file_ok = 0;
     (void)arg;
     pthread_mutex_lock(&g_test_lock);
     /* Store a <= 3800 B recipe and a > 3800 B RMC1 chunked recipe concurrently
@@ -65,10 +69,30 @@ static void *concurrent_writer(void *arg)
         vol_recipe_store(g_v, g_big_blob, sizeof g_big_blob, g_big_addr) == 0) {
         alloc_pba = alloc_blocks(g_v, g_v->sb.shadow_zone_start,
                                  g_v->sb.shadow_zone_blocks, 2, 0, INVFS_ALLOC_DATA);
-        if (alloc_pba != 0) {
+        if (alloc_pba != 0)
             vol_free_blocks(g_v, alloc_pba, 2);
-            g_conc_ok = 1;
+
+        /* Also perform concurrent delta mutations (0x01 inode update/create,
+         * 0x03 xattr, 0x01 delete, and full file write commit) during the
+         * unlocked verify window so fold_rebase_delta() is exercised end-to-end. */
+        fill_inode(1, 0755, 999999ull, &in_upd);
+        fill_inode(150, 0640, 123456ull, &in_new);
+        if (vol_inode_delta_put(g_v, 1, &in_upd) == 0 &&
+            vol_inode_delta_put(g_v, 150, &in_new) == 0 &&
+            vol_set_xattr(g_v, 150, "user.conc", xval, sizeof xval) == 0 &&
+            vol_inode_delta_delete(g_v, 2) == 0) {
+            invfs_wsession *ws = NULL;
+            if (vol_replace_file(g_v, "conc.bin", NULL, 0) != 0 &&
+                vol_write_begin(g_v, "conc.bin", 0, &ws) && ws) {
+                if (vol_write_range(ws, 0, g_conc_file_buf,
+                                    sizeof g_conc_file_buf) == 0 &&
+                    vol_write_commit(ws) == 0)
+                    file_ok = 1;
+                vol_write_abort(ws);
+            }
         }
+        if (file_ok)
+            g_conc_ok = 1;
     }
     pthread_mutex_unlock(&g_test_lock);
     return NULL;
@@ -115,6 +139,8 @@ int main(int argc, char **argv)
         g_small_blob[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
     for (i = 0; i < (int)sizeof g_big_blob; i++)
         g_big_blob[i] = (uint8_t)((i * 131u + 7u) & 0xFFu);
+    for (i = 0; i < (int)sizeof g_conc_file_buf; i++)
+        g_conc_file_buf[i] = (uint8_t)((i * 41u + (i >> 8)) & 0xFFu);
 
     g_v = vol_open(img, &err);
     ok(g_v != NULL, "vol_open succeeds");
@@ -178,6 +204,32 @@ int main(int argc, char **argv)
         free(b2);
     }
 
+    {
+        invfs_inode chk = {0};
+        uint8_t xv[8] = {0};
+        size_t xlen = sizeof xv;
+        uint64_t cino = 0;
+        int frc = vol_find_rc(g_v, "conc.bin", &cino);
+        uint8_t *rbuf = (uint8_t *)malloc(sizeof g_conc_file_buf);
+        int got = (frc == 1 && cino && rbuf)
+            ? vol_read_range(g_v, cino, 0, sizeof g_conc_file_buf, rbuf) : -1;
+        ok(vol_inode_get(g_v, 1, &chk) == 1 &&
+           chk.size == 999999ull && chk.mode == 0755,
+           "concurrent delta inode update survived fold_delta_reset");
+        ok(vol_inode_get(g_v, 150, &chk) == 1 &&
+           chk.size == 123456ull && chk.mode == 0640,
+           "concurrent delta inode create survived fold_delta_reset");
+        ok(vol_get_xattr(g_v, 150, "user.conc", xv, &xlen) == 0 &&
+           xlen == 4 && memcmp(xv, "OK14", 4) == 0,
+           "concurrent delta xattr survived fold_delta_reset");
+        ok(vol_inode_get(g_v, 2, &chk) == 0,
+           "concurrent delta inode delete survived fold_delta_reset");
+        ok(cino != 0 && got == (int)sizeof g_conc_file_buf &&
+           memcmp(rbuf, g_conc_file_buf, sizeof g_conc_file_buf) == 0,
+           "concurrent file write commit survived fold_delta_reset");
+        free(rbuf);
+    }
+
     memset(&rep, 0, sizeof rep);
     ok(vol_fsck_scan(g_v, &rep, 0) == 0 && rep.bad_pages == 0 &&
        rep.slots_torn == 0 && rep.cycles == 0 && rep.recipe_bad == 0,
@@ -209,7 +261,7 @@ int main(int argc, char **argv)
     ok(vol_fold(g_v) == 0 && vol_delta_count(g_v) == 0,
        "volume folds cleanly once bg_abort cleared");
 
-    /* Leg 3: standalone bin/invf-fold CLI */
+    /* Leg 3: standalone bin/invf-fold CLI + vol_inode_alloc O(log N) check */
     for (i = 300; i < 310; i++) {
         invfs_inode in;
         fill_inode((uint64_t)i, 0644, (uint64_t)i, &in);
@@ -217,6 +269,11 @@ int main(int argc, char **argv)
             ok(0, "delta put for invf-fold CLI leg");
             goto out;
         }
+    }
+    for (i = 0; i < 40; i++) {
+        char dname[32];
+        snprintf(dname, sizeof dname, "trailing-dirent-%02d", i);
+        (void)vol_dirent_delta_put(g_v, 309, dname, 300);
     }
     vol_close(g_v);
     g_v = NULL;
@@ -240,6 +297,8 @@ int main(int argc, char **argv)
     g_v = vol_open(img, &err);
     ok(g_v != NULL && vol_delta_count(g_v) == 0,
        "invf-fold left delta=0 on reopen");
+    ok(g_v && vol_inode_alloc(g_v) == 310,
+       "vol_inode_alloc skips dirents/recipes and recovers 310");
 
 out:
     if (g_v) {

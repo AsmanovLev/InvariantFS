@@ -634,8 +634,121 @@ static int fold_merge_cb(void *ctx, bt_key k, bt_val v)
  * ordering is not a style choice: publishing the root before resetting the
  * delta is what makes a crash in between replayable (re-applying an absolute
  * record is idempotent), and resetting the delta first would lose it. */
+typedef struct {
+    fold_list l;
+    uint64_t  snap_seq;
+} fold_after_ctx;
+
+static int fold_collect_after_cb(void *ctx_, const uint8_t *key, uint16_t klen,
+                                 const delta_ref *ref)
+{
+    fold_after_ctx *ac = (fold_after_ctx *)ctx_;
+    if (ref->seq <= ac->snap_seq)
+        return 0;
+    return fold_collect_cb(&ac->l, key, klen, ref);
+}
+
+/* Apply a sorted fold_list onto `*root_io`, ensuring an empty resulting tree
+ * still carries a durable empty-leaf root at >= empty_gen. */
+static int fold_apply_list(invfs_volume *v, uint64_t empty_gen,
+                           const fold_list *l, invfs_blkptr *root_io)
+{
+    invfs_blkptr root = *root_io, nr;
+    bt_key key;
+    bt_val val;
+    size_t i;
+
+    for (i = 0; i < l->n; i++) {
+        const fold_ent *e = &l->ent[i];
+        key.p = e->key;
+        key.n = e->klen;
+        if (e->flags & FOLD_FLAG_DELETE) {
+            int found = 0;
+            val.p = NULL;
+            val.n = 0;
+            if (btree_search(v, root, key, &val, &found) != 0) {
+                fprintf(stderr, "fold: FAILED looking up record #%zu of %zu\n",
+                        i, l->n);
+                return -1;
+            }
+            if (!found)
+                continue;
+            if (btree_delete(v, root, key, &nr) != 0) {
+                fprintf(stderr, "fold: FAILED applying delete at #%zu of %zu "
+                        "(btree_delete)\n", i, l->n);
+                return -1;
+            }
+            root = nr;
+        } else {
+            val.p = e->val;
+            val.n = e->vlen;
+            if (btree_upsert(v, root, key, val, &nr) != 0) {
+                fprintf(stderr, "fold: FAILED applying records at #%zu of %zu "
+                        "(btree upsert/delete)\n", i, l->n);
+                return -1;
+            }
+            root = nr;
+        }
+    }
+
+    /* An emptied tree (every base row deleted and no upsert) must still name
+     * a durable root page (WP-M5's empty-leaf convention). */
+    if (root.pba == 0) {
+        uint8_t page[INVFS_BLOCK_SIZE];
+        uint64_t pba = mbuf_alloc(v, empty_gen);
+        btree_orphan_note_alloc(v, pba);
+        if (!pba)
+            return -1;
+        mbuf_page_init(page, INVFS_PAGE_LEVEL_LEAF, empty_gen);
+        if (mbuf_write(v, pba, page) != 0) {
+            mbuf_free(v, pba);
+            return -1;
+        }
+        mbuf_ptr_set(&root, pba, page, INVFS_BP_LEAF | INVFS_BP_ROOT);
+    }
+
+    *root_io = root;
+    return 0;
+}
+
+/* Merge any delta records written while g_io_lock was unlocked during verify
+ * (seq > snap_seq) onto `root_io` before mbuf_root_publish & delta reset. */
+static int fold_rebase_delta(invfs_volume *v, invfs_blkptr *root_io,
+                             uint64_t snap_seq)
+{
+    fold_after_ctx ac;
+    int rc;
+
+    if (vol_delta_current_seq(v) <= snap_seq)
+        return 0;
+    memset(&ac, 0, sizeof ac);
+    ac.l.v = v;
+    ac.snap_seq = snap_seq;
+    rc = vol_delta_iter(v, fold_collect_after_cb, &ac);
+    if (rc != 0 || ac.l.oom) {
+        fold_list_free(&ac.l);
+        return -1;
+    }
+    if (ac.l.n == 0) {
+        fold_list_free(&ac.l);
+        return 0;
+    }
+    fold_sort(&ac.l);
+    rc = fold_apply_list(v, root_io->gen + 1, &ac.l, root_io);
+    fold_list_free(&ac.l);
+    if (rc != 0)
+        return -1;
+    if (vol_bitmap_flush(v) != 0)
+        return -1;
+    if (vmux_barrier(v, "fold rebase delta") < 0)
+        return -1;
+    fold_cache_invalidate(v);
+    return 0;
+}
+
 static int fold_finish_tree(invfs_volume *v, invfs_blkptr old_root,
-                            invfs_blkptr root, const vol_fold_lock_ops *ops)
+                            invfs_blkptr root, const vol_fold_lock_ops *ops,
+                            uint64_t snap_seq)
 {
     uint64_t old_delta_pba;
     int failed_reset = 0;
@@ -680,8 +793,17 @@ static int fold_finish_tree(invfs_volume *v, invfs_blkptr old_root,
     }
 
     if (ops && ops->unlock) {
+        if (vol_delta_drain(v) != 0) {
+            fold_side_stop(v);
+            fprintf(stderr, "fold: FAILED draining concurrent delta writes\n");
+            return -1;
+        }
         if (fold_side_replay(v, &root) != 0) {
             fprintf(stderr, "fold: FAILED rebasing concurrent 0x04 recipes\n");
+            return -1;
+        }
+        if (fold_rebase_delta(v, &root, snap_seq) != 0) {
+            fprintf(stderr, "fold: FAILED rebasing concurrent delta records\n");
             return -1;
         }
     }
@@ -715,7 +837,8 @@ static int fold_finish_tree(invfs_volume *v, invfs_blkptr old_root,
 
 static int fold_bulk_complete(invfs_volume *v, fold_list *l,
                               invfs_blkptr old_root,
-                              const vol_fold_lock_ops *ops)
+                              const vol_fold_lock_ops *ops,
+                              uint64_t snap_seq)
 {
     fold_merge m;
     btree_bulk *b;
@@ -745,7 +868,7 @@ static int fold_bulk_complete(invfs_volume *v, fold_list *l,
     }
     btree_bulk_free(b);
 
-    return fold_finish_tree(v, old_root, root, ops);
+    return fold_finish_tree(v, old_root, root, ops, snap_seq);
 }
 
 static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops);
@@ -765,10 +888,8 @@ int vol_fold(invfs_volume *v)
 static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
 {
     fold_list list;
-    invfs_blkptr old_root, root, nr;
-    bt_key key;
-    bt_val val;
-    size_t i;
+    invfs_blkptr old_root, root;
+    uint64_t snap_seq;
     int rc = 0;
 
     if (!v)
@@ -800,6 +921,7 @@ static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
         return -1;                       /* pre-publish: volume untouched */
     }
     fold_sort(&list);
+    snap_seq = vol_delta_current_seq(v);
 
     if (vol_base_root(v, &old_root) != 0) {
         fprintf(stderr, "fold: FAILED reading the base root\n");
@@ -810,7 +932,7 @@ static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
 
     if (fold_bulk_on()) {
         fprintf(stderr, "fold: bulk path, %zu record(s)\n", list.n);
-        rc = fold_bulk_complete(v, &list, old_root, ops);
+        rc = fold_bulk_complete(v, &list, old_root, ops, snap_seq);
         fold_list_free(&list);
         return rc;
     }
@@ -818,63 +940,13 @@ static int vol_fold_impl_mt(invfs_volume *v, const vol_fold_lock_ops *ops)
     /* (1) apply every live record to a COW copy of the base. A delete whose
      * key is absent is a no-op; upsert of the same value is idempotent when a
      * crash forces a re-fold. */
-    for (i = 0; i < list.n; i++) {
-        fold_ent *e = &list.ent[i];
-        key.p = e->key;
-        key.n = e->klen;
-        if (e->flags & FOLD_FLAG_DELETE) {
-            int found = 0;
-            val.p = NULL;
-            val.n = 0;
-            if (btree_search(v, root, key, &val, &found) != 0) {
-                rc = -1;
-                break;
-            }
-            if (!found)
-                continue;
-            if (btree_delete(v, root, key, &nr) != 0) {
-                rc = -1;
-                break;
-            }
-            root = nr;
-        } else {
-            val.p = e->val;
-            val.n = e->vlen;
-            if (btree_upsert(v, root, key, val, &nr) != 0) {
-                rc = -1;
-                break;
-            }
-            root = nr;
-        }
-    }
-    if (rc != 0) {
-        fprintf(stderr, "fold: FAILED applying records at #%zu of %zu "
-                        "(btree upsert/delete)\n", i, list.n);
+    if (fold_apply_list(v, old_root.pba ? old_root.gen + 1 : 1,
+                        &list, &root) != 0) {
         fold_list_free(&list);
         return -1;
     }
 
-    /* An emptied tree (every base row deleted and no upsert) must still name
-     * a durable root page (WP-M5's empty-leaf convention). */
-    if (root.pba == 0) {
-        uint8_t page[INVFS_BLOCK_SIZE];
-        uint64_t gen = old_root.pba ? old_root.gen + 1 : 1;
-        uint64_t pba = mbuf_alloc(v, gen);
-        btree_orphan_note_alloc(v, pba);
-        if (!pba) {
-            fold_list_free(&list);
-            return -1;
-        }
-        mbuf_page_init(page, INVFS_PAGE_LEVEL_LEAF, gen);
-        if (mbuf_write(v, pba, page) != 0) {
-            mbuf_free(v, pba);
-            fold_list_free(&list);
-            return -1;
-        }
-        mbuf_ptr_set(&root, pba, page, INVFS_BP_LEAF | INVFS_BP_ROOT);
-    }
-
-    rc = fold_finish_tree(v, old_root, root, ops);
+    rc = fold_finish_tree(v, old_root, root, ops, snap_seq);
     fold_list_free(&list);
     return rc;
 }

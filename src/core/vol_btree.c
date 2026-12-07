@@ -5315,22 +5315,54 @@ int vol_dirent_scan(invfs_volume *v, uint64_t parent,
     return rc;
 }
 
-/* Highest 8-byte inode key currently in the base tree (0 = none). Used to
- * resume the id allocator after a reopen: RT30 carries no counter, and
- * reusing an id would alias two inodes. One full scan per mount, not per
- * create. */
-static int max_inode_cb(void *ctx, bt_key k, bt_val val)
+/* Highest 8-byte inode key currently in the base tree (< 2^56, sorted
+ * before 0x01/0x03/0x04 prefixes). Used to resume the id allocator after a
+ * reopen: right-to-left descent skips xattr/recipe subtrees in O(log N). */
+static int bt_max_inode_rec(invfs_volume *v, invfs_blkptr ptr,
+                            uint64_t *max_out, int *found_out)
 {
-    uint64_t *max = (uint64_t *)ctx;
-    uint64_t id = 0;
-    int i;
-    (void)val;
-    if (k.n != 8)
-        return 0;   /* a dirent key is >= 10 bytes: inode rows only */
-    for (i = 0; i < 8; i++)
-        id = (id << 8) | k.p[i];
-    if (id > *max)
-        *max = id;
+    uint8_t buf[INVFS_BLOCK_SIZE];
+    bt_ent *e;
+    int n, level, i;
+
+    if (ptr.pba == 0)
+        return 0;
+    e = (bt_ent *)malloc(sizeof(bt_ent) * BT_MAX_ENTRIES);
+    if (!e)
+        return -1;
+    if (bt_read(v, ptr, buf, e, &n, &level) != 0) {
+        free(e);
+        return -1;
+    }
+    if (level == INVFS_PAGE_LEVEL_LEAF) {
+        for (i = n - 1; i >= 0; i--) {
+            if (e[i].klen == 8) {
+                uint64_t id = 0;
+                int j;
+                for (j = 0; j < 8; j++)
+                    id = (id << 8) | e[i].k[j];
+                *max_out = id;
+                *found_out = 1;
+                free(e);
+                return 0;
+            }
+        }
+        free(e);
+        return 0;
+    }
+    for (i = n - 1; i >= 0; i--) {
+        if (e[i].klen > 0 && e[i].k[0] >= 0x01u)
+            continue;
+        if (bt_max_inode_rec(v, e[i].child, max_out, found_out) != 0) {
+            free(e);
+            return -1;
+        }
+        if (*found_out) {
+            free(e);
+            return 0;
+        }
+    }
+    free(e);
     return 0;
 }
 
@@ -5371,26 +5403,24 @@ uint64_t vol_inode_alloc(invfs_volume *v)
     if (!v->id_recovered) {
         invfs_blkptr root;
         uint64_t max = 0;
+        uint8_t hi1 = 0x01u;
+        int found = 0;
         if (ready(v) != 0)
             return 0;
-        /* Reclaim reader epoch. This is a READ and the easy one to miss:
-         * the high-water-mark scan runs once per mount, from the create
-         * path, and it walks the whole base tree exactly as a readdir
-         * would. */
+        /* Reclaim reader epoch. Reads immutable base pages from root. */
         (void)vol_reclaim_reader_snapshot();
         if (base_root(v, &root) != 0) {
             vol_reclaim_reader_release();
             return 0;
         }
-        if (btree_scan(v, root, (bt_key){NULL, 0}, (bt_key){NULL, 0},
-                       max_inode_cb, &max) != 0) {
+        if (bt_max_inode_rec(v, root, &max, &found) != 0) {
             vol_reclaim_reader_release();
             return 0;
         }
         vol_reclaim_reader_release();
         /* WP-M12: a create since the last fold is delta-only, so the base
-         * scan alone would miss it. Unbounded range; only 8-byte keys count. */
-        if (vol_delta_range(v, NULL, 0, NULL, 0,
+         * scan alone would miss it. Bounded to < 0x01 to skip xattrs/recipes. */
+        if (vol_delta_range(v, NULL, 0, &hi1, 1,
                             max_inode_delta_cb, &max) != 0)
             return 0;
         if (v->next_inode_id > max + 1)
@@ -6001,7 +6031,8 @@ int vol_iter_live_inodes(invfs_volume *v,
      * upper bound is tight */
     {
         uint64_t m = 0;
-        (void)vol_delta_range(v, NULL, 0, NULL, 0,
+        uint8_t hi1 = 0x01u;
+        (void)vol_delta_range(v, NULL, 0, &hi1, 1,
                               max_inode_delta_cb, &m);
         max_id = m;
     }
@@ -6022,8 +6053,8 @@ int vol_iter_live_inodes(invfs_volume *v,
     (void)vol_reclaim_reader_snapshot();
     if (base_root(v, &root) == 0 && root.pba != 0) {
         uint64_t m = 0;
-        (void)btree_scan(v, root, (bt_key){NULL, 0}, (bt_key){NULL, 0},
-                         max_inode_cb, &m);
+        int found = 0;
+        (void)bt_max_inode_rec(v, root, &m, &found);
         if (m > max_id)
             max_id = m;
     }

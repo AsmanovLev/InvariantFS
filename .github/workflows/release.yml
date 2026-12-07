@@ -14,7 +14,7 @@ on:
       tag:
         description: "Tag or version to build (defaults to latest release pin)"
         required: false
-        default: 'v0.7.0-rc13'
+        default: 'v0.7.0-rc14'
 
 permissions:
   contents: write

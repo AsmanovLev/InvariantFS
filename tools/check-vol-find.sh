@@ -62,18 +62,18 @@ src/cli/crc32c_test.c:364:ACTS  # LEG 4: a miss FAILS the test. Whether the name
 src/cli/crc32c_test.c:368:ACTS  # LEG 4: the diagnostic that names the name whose lookup missed. Reached only after :364 has already failed, so it reports rather than decides.
 src/cli/crc32c_test.c:413:ACTS  # LEG 5: as :364, on the cross-machine reopen, where a miss is the reported symptom.
 src/cli/crc32c_test.c:417:ACTS  # LEG 5: as :368, on the cross-machine reopen.
-src/cli/fuse_fs.c:1946:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
-src/cli/fuse_fs.c:2258:SKIP
-src/cli/fuse_fs.c:3459:SKIP   # close stamp: re-read the row so a chmod during the open survives it
-src/cli/fuse_fs.c:3474:SKIP
-src/cli/fuse_fs.c:3714:SKIP
-src/cli/fuse_fs.c:3786:SKIP
-src/cli/fuse_fs.c:4123:SKIP
-src/cli/fuse_fs.c:4359:SKIP
-src/cli/fuse_fs.c:4447:SKIP
-src/cli/fuse_fs.c:4482:SKIP
-src/cli/fuse_fs.c:4513:SKIP
-src/cli/fuse_fs.c:4740:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
+src/cli/fuse_fs.c:1947:SKIP   # readdirplus: snapshot/row miss degrades to NULL (kernel re-stats); the lookup decides nothing
+src/cli/fuse_fs.c:2259:SKIP
+src/cli/fuse_fs.c:3460:SKIP   # close stamp: re-read the row so a chmod during the open survives it
+src/cli/fuse_fs.c:3475:SKIP
+src/cli/fuse_fs.c:3715:SKIP
+src/cli/fuse_fs.c:3787:SKIP
+src/cli/fuse_fs.c:4124:SKIP
+src/cli/fuse_fs.c:4360:SKIP
+src/cli/fuse_fs.c:4448:SKIP
+src/cli/fuse_fs.c:4483:SKIP
+src/cli/fuse_fs.c:4514:SKIP
+src/cli/fuse_fs.c:4741:SKIP   # invf_fallocate: vol_mark_pending ignores 0 on a concurrent unlink
 src/cli/heat_walk_test.c:365:SKIP
 src/cli/lane_release_test.c:243:SKIP
 src/cli/ls.c:121:SKIP

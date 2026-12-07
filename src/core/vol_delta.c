@@ -1841,6 +1841,18 @@ uint64_t vol_delta_pending(invfs_volume *v)
     return n;
 }
 
+uint64_t vol_delta_current_seq(const invfs_volume *v)
+{
+    uint64_t s;
+
+    if (!v)
+        return 0;
+    pthread_mutex_lock(&g_delta_lock);
+    s = v->delta_seq;
+    pthread_mutex_unlock(&g_delta_lock);
+    return s;
+}
+
 int vol_delta_lookup(invfs_volume *v, const uint8_t *key, uint16_t klen,
                      delta_ref *out)
 {

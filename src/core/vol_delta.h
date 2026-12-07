@@ -246,6 +246,8 @@ int vol_delta_range(invfs_volume *v,
 
 /* Distinct keys currently indexed. */
 uint64_t vol_delta_count(const invfs_volume *v);
+/* Current monotonic sequence number of appended delta records. */
+uint64_t vol_delta_current_seq(const invfs_volume *v);
 /* records indexed / segments in the chain / payload bytes appended. */
 void vol_delta_stats(const invfs_volume *v, uint64_t *records,
                      uint64_t *segments, uint64_t *bytes);
