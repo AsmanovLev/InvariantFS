@@ -26,7 +26,7 @@ depends="fuse3 zstd zlib gcompat"
 makedepends=""
 options="!strip !check"
 source="invfs-v${_releasever}-x86_64.tar.zst"
-sha256sums="961fc1b56381e4e2d42e9b5e3ed64dd05e9f2123f0546f2b37e01a862ed2e4c6  invfs-v0.7.0-rc14-x86_64.tar.zst"
+sha256sums="e961d6003cb7b078593b70dcbf39bbde28e54b2592eb4eef336c77085482c368  invfs-v0.7.0-rc15-x86_64.tar.zst"
 
 builddir="$srcdir/invfs-v${_releasever}-x86_64"
 

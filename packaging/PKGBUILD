@@ -33,7 +33,7 @@ source=("invfs-v$_releasever-$arch.tar.zst")
 # paste ONLY the hash -- a filename in this array fails the build with
 # '<name> is not a valid integrity check' (caught by the ISO install test,
 # which really runs makepkg; CI's arch leg only ever ran package()).
-sha256sums=('961fc1b56381e4e2d42e9b5e3ed64dd05e9f2123f0546f2b37e01a862ed2e4c6')
+sha256sums=('e961d6003cb7b078593b70dcbf39bbde28e54b2592eb4eef336c77085482c368')
 
 # makepkg-only needs: the artifact ships compiled, so there is nothing to
 # strip or debug-package (and both would rewrite the checksummed bytes);
